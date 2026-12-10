@@ -1,0 +1,8 @@
+.DS_Store
+node_modules/
+outputs/
+dist/
+logs/
+artifacts/
+*.zip
+*.log

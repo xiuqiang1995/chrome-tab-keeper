@@ -1,0 +1,130 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Keeper } from "../engine.js";
+import { createPortHub } from "../router.js";
+
+function makePort({ name = "tab-keeper-ui", id = "ext-self", tab = null } = {}) {
+  const messages = [];
+  const listeners = { message: [], disconnect: [] };
+  let disconnected = false;
+  return {
+    name,
+    sender: { id, tab },
+    messages,
+    isDisconnected: () => disconnected,
+    postMessage: msg => messages.push(structuredClone(msg)),
+    disconnect: () => {
+      disconnected = true;
+      for (const fn of listeners.disconnect) fn();
+    },
+    onMessage: { addListener: fn => listeners.message.push(fn) },
+    onDisconnect: { addListener: fn => listeners.disconnect.push(fn) },
+    emitMessage: msg => { for (const fn of listeners.message) fn(msg); }
+  };
+}
+
+function makeEnv() {
+  const tabs = new Map([
+    [1, { id: 1, index: 0, windowId: 1, url: "https://example.test/app", title: "App", pinned: false, active: true, status: "complete", lastAccessed: 1900000000000 }],
+    [2, { id: 2, index: 1, windowId: 1, url: "chrome://extensions", title: "扩展程序", pinned: false, active: false, status: "complete", lastAccessed: 1900000000000 }]
+  ]);
+  const local = {};
+  const session = {};
+  const sidePanelOpens = [];
+  const area = (data) => ({
+    get: async key => ({ [key]: structuredClone(data[key]) }),
+    set: async value => Object.assign(data, structuredClone(value)),
+    setAccessLevel: async () => {}
+  });
+  const api = {
+    runtime: { id: "ext-self" },
+    storage: { local: area(local), session: area(session) },
+    tabs: {
+      query: async () => [...tabs.values()].map(t => structuredClone(t)),
+      get: async id => {
+        if (!tabs.has(id)) throw new Error("No tab with id");
+        return structuredClone(tabs.get(id));
+      },
+      update: async (id, patch) => {
+        Object.assign(tabs.get(id), patch);
+        return structuredClone(tabs.get(id));
+      },
+      move: async () => {},
+      remove: async id => tabs.delete(id),
+      create: async opts => {
+        const tab = { id: 99, index: tabs.size, windowId: 1, url: opts.url || "about:blank", title: "New", pinned: false, active: true, status: "complete" };
+        tabs.set(tab.id, tab);
+        return structuredClone(tab);
+      }
+    },
+    alarms: { get: async () => ({ name: "tab-keeper-sweep" }), create: async () => {} },
+    commands: { getAll: async () => [{ name: "toggle-drawer", shortcut: "⌥S" }] },
+    sidePanel: {
+      setPanelBehavior: async () => {},
+      open: async opts => { sidePanelOpens.push(opts); }
+    },
+    windows: { update: async () => {}, getLastFocused: async () => ({ id: 1 }) }
+  };
+
+  let seq = 0;
+  const keeper = new Keeper(api, { now: () => 1900000000000, uuid: () => `u-${++seq}` });
+  let chain = Promise.resolve();
+  let ready = false;
+  const enqueue = op => {
+    const p = chain.then(async () => {
+      if (!ready) { await keeper.init(); ready = true; }
+      return op();
+    });
+    chain = p.catch(() => {});
+    return p;
+  };
+  const hub = createPortHub({ api, enqueue, keeper, broadcastDelayMs: 0 });
+  return { api, tabs, keeper, hub, sidePanelOpens, enqueue };
+}
+
+test("Route C 双模路由与 Port 实时广播：普通页切换抽屉、受保护页回退原生侧栏、双方实时同步", async () => {
+  const env = makeEnv();
+  const contentPort = makePort({ tab: { id: 1, windowId: 1, incognito: false } });
+  const sidePanelPort = makePort({ tab: null });
+  const foreignPort = makePort({ id: "other-ext" });
+  const incognitoPort = makePort({ tab: { id: 88, windowId: 2, incognito: true } });
+
+  assert.equal(env.hub.attachPort(foreignPort), false);
+  assert.equal(foreignPort.isDisconnected(), true);
+  assert.equal(env.hub.attachPort(incognitoPort), false);
+  assert.equal(incognitoPort.isDisconnected(), true);
+
+  assert.equal(env.hub.attachPort(contentPort), true);
+  assert.equal(env.hub.attachPort(sidePanelPort), true);
+  await env.enqueue(async () => {});
+
+  // Both ports received initial live model snapshot
+  assert.equal(contentPort.messages[0].type, "state");
+  assert.equal(sidePanelPort.messages[0].type, "state");
+
+  // Regular page with connected content port -> toggles Shadow DOM drawer
+  assert.equal(env.hub.toggleSurfaceForTab(env.tabs.get(1)), "drawer");
+  assert.equal(contentPort.messages.at(-1).type, "toggle-drawer");
+  assert.equal(env.sidePanelOpens.length, 0);
+
+  // Protected page (chrome://extensions) -> auto-fallback to native Side Panel
+  assert.equal(env.hub.toggleSurfaceForTab(env.tabs.get(2)), "sidepanel");
+  assert.deepEqual(env.sidePanelOpens[0], { windowId: 1 });
+
+  // Content port creates folder & pins tab 1 -> BOTH content port and native Side Panel receive real-time state update!
+  contentPort.emitMessage({ requestId: 7, type: "createFolder", name: "同步验证", tabId: 1 });
+  await new Promise(r => setTimeout(r, 20));
+  const rpcReply = contentPort.messages.find(m => m.type === "response" && m.requestId === 7);
+  assert.equal(rpcReply.ok, true);
+  assert.equal(rpcReply.data.name, "同步验证");
+
+  const latestSidePanelState = sidePanelPort.messages.filter(m => m.type === "state").at(-1);
+  assert.equal(latestSidePanelState.data.folders.length, 1);
+  assert.equal(latestSidePanelState.data.folders[0].name, "同步验证");
+  assert.equal(latestSidePanelState.data.settings.drawerMode, "edge");
+
+  // Unscripted regular page (no content port attached) -> gracefully falls back to native Side Panel
+  contentPort.disconnect();
+  assert.equal(env.hub.toggleSurfaceForTab(env.tabs.get(1)), "sidepanel-fallback");
+  assert.equal(env.sidePanelOpens.length, 2);
+});
