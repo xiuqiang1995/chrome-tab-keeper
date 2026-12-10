@@ -2,12 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Keeper } from "../engine.js";
 import {
+  APP_VERSION,
   BACKUP_SCHEMA,
+  EDGE_HIT_WIDTH,
   HOVER_PEEK_DELAY,
   SCHEMA_VERSION,
   STORAGE_KEY,
+  UNDO_CLEAR_WINDOW_MS,
   eligible,
   freshState,
+  fuzzyScore,
   isProtectedUrl,
   menuPosition,
   migrateState,
@@ -90,8 +94,8 @@ function fixture(initial = [
         if (fault.create) throw new Error("Creation failed");
         const tab = {
           id: nextId++,
-          index: tabs.size,
-          windowId: 1,
+          index: options.index ?? tabs.size,
+          windowId: options.windowId ?? 1,
           title: "Original",
           url: "about:blank",
           pinned: false,
@@ -100,6 +104,12 @@ function fixture(initial = [
           lastAccessed: now,
           ...options
         };
+        const siblings = [...tabs.values()]
+          .filter(item => item.windowId === tab.windowId)
+          .sort((a, b) => a.index - b.index);
+        const insertAt = Math.max(0, Math.min(tab.index, siblings.length));
+        siblings.splice(insertAt, 0, tab);
+        siblings.forEach((item, pos) => { item.index = pos; });
         tabs.set(tab.id, tab);
         return structuredClone(tab);
       }
@@ -381,7 +391,36 @@ test("版本迁移：1.2.0 (v1) -> 1.3.0 (v2) -> 1.4.0 (v3) 原位升级零丢�
   assert.equal(model.archives[0].alias, "旧别名");
   assert.equal(model.tabs.find(t => t.id === 1).alias, "旧版自定义标题");
   assert.deepEqual(model.pinnedLayout.map(n => n.tabId), [1, 2]);
-  assert.ok(keeper.state.diagnostics.some(d => d.code === "migrated:v1->v3"));
+  assert.ok(keeper.state.diagnostics.some(d => d.code === "migrated:v1->v4"));
+  assert.equal(model.version, APP_VERSION);
+
+  // Also test v3 (1.4.0) -> v4 (1.4.1) lossless migration preserving folders, pinnedItems, aliases, archives & settings
+  const legacyV3 = {
+    version: 3,
+    settings: { enabled: true, hours: 24, drawerMode: "rail", drawerPinned: true, hoverPeek: false, drawerWidth: 340 },
+    epoch: "v3-epoch",
+    live: {},
+    activeByWindow: {},
+    aliases: { "https://example.test/0": "工作首页" },
+    folders: [{ id: "f-work", name: "工作", collapsed: true, createdAt: START }],
+    pinnedItems: [
+      { type: "folder", folderId: "f-work", items: [{ tabId: 1, url: "https://example.test/0" }] },
+      { type: "tab", tabId: 2, url: "https://example.test/1" }
+    ],
+    archives: [{ id: "arch-v3", tabId: 50, epoch: "v3", url: "https://example.test/a", title: "A", alias: "甲", lastUsed: START, archivedAt: START, status: "closed" }],
+    diagnostics: []
+  };
+  const v3Migrated = migrateState(legacyV3);
+  assert.equal(v3Migrated.migratedFrom, 3);
+  assert.equal(v3Migrated.state.version, 4);
+  assert.equal(v3Migrated.state.settings.drawerMode, "rail");
+  assert.equal(v3Migrated.state.settings.drawerWidth, 340);
+  assert.deepEqual(v3Migrated.state.favorites, []);
+  assert.equal(v3Migrated.state.folders[0].name, "工作");
+  assert.equal(v3Migrated.state.pinnedItems[0].items[0].pinnedUrl, "https://example.test/0");
+  assert.equal(v3Migrated.state.pinnedItems[1].pinnedUrl, "https://example.test/1");
+  assert.equal(v3Migrated.state.aliases["https://example.test/0"], "工作首页");
+  assert.equal(v3Migrated.state.archives.length, 1);
 
   // Future unknown version must still throw safely
   assert.throws(() => migrateState({ version: 99 }), /不兼容/);
@@ -463,4 +502,168 @@ test("Clear 仅归档所选安全标签，右键菜单边界与输入法按键�
     assert.ok(point.left >= 6 && point.left + 196 <= width - 6);
     assert.ok(point.top >= 6 && point.top + 170 <= 194);
   }
+});
+
+test("1.4.1 Favorites 宫格：加入、拖拽排序持久化、休眠唤醒与移出", async () => {
+  const env = groupedFixture();
+  const keeper = env.newKeeper();
+  await keeper.init();
+
+  const fav1 = await keeper.addFavorite({ tabId: 1 });
+  const fav2 = await keeper.addFavorite({ tabId: 3 }); // Today tab -> auto-pins in Chrome
+  assert.equal(env.tabs.get(3).pinned, true);
+
+  let model = await keeper.model();
+  assert.equal(model.favorites.length, 2);
+  assert.deepEqual(model.favorites.map(f => f.id), [fav1.id, fav2.id]);
+  assert.equal(model.favorites[0].loaded, true);
+  // Favorites should NOT duplicate in Pinned list
+  assert.equal(model.pinnedLayout.some(n => n.type === "tab" && n.tabId === 1), false);
+
+  // Reorder fav2 before fav1 and persist across cold reload
+  await keeper.reorderFavorite({ favoriteId: fav2.id, targetId: fav1.id, after: false });
+  const reloaded = env.newKeeper();
+  await reloaded.init();
+  model = await reloaded.model();
+  assert.deepEqual(model.favorites.map(f => f.id), [fav2.id, fav1.id]);
+
+  // Sleep favorite -> closes Chrome tab but keeps Favorite entry with loaded=false
+  await reloaded.sleepFavorite({ favoriteId: fav2.id });
+  assert.equal(env.tabs.has(3), false);
+  model = await reloaded.model();
+  const sleptFav = model.favorites.find(f => f.id === fav2.id);
+  assert.equal(sleptFav.loaded, false);
+  assert.equal(sleptFav.sleeping, true);
+
+  // Click sleeping favorite -> wakes immediately as pinned tab
+  const wakeRes = await reloaded.activateFavorite({ favoriteId: fav2.id });
+  assert.equal(wakeRes.woken, true);
+  assert.equal(env.tabs.get(wakeRes.tabId).pinned, true);
+  model = await reloaded.model();
+  assert.equal(model.favorites.find(f => f.id === fav2.id).loaded, true);
+
+  // Remove favorite -> unpins tab back to Today cleanly
+  await reloaded.removeFavorite({ favoriteId: fav1.id, unpin: true });
+  assert.equal(env.tabs.get(1).pinned, false);
+  model = await reloaded.model();
+  assert.equal(model.favorites.length, 1);
+});
+
+test("1.4.1 Pinned 休眠不删、文件夹保留原位、偏离原 URL 一键 ↺ 复位与彻底取消固定", async () => {
+  const env = groupedFixture();
+  const keeper = env.newKeeper();
+  await keeper.init();
+
+  const folder = await keeper.createFolder({ name: "核心工作", tabId: 1 });
+  let model = await keeper.model();
+  const pinnedItem = model.pinnedLayout.find(n => n.type === "folder").items[0];
+  assert.equal(pinnedItem.pinnedUrl, "https://example.test/0");
+  assert.equal(pinnedItem.drifted, false);
+
+  // Navigate inside pinned tab to a subpath -> drifted becomes true while pinnedUrl stays intact!
+  env.tabs.get(1).url = "https://example.test/0/pull/42";
+  await keeper.touch(1);
+  model = await keeper.model();
+  const driftedItem = model.pinnedLayout.find(n => n.type === "folder").items[0];
+  assert.equal(driftedItem.url, "https://example.test/0/pull/42");
+  assert.equal(driftedItem.pinnedUrl, "https://example.test/0");
+  assert.equal(driftedItem.drifted, true);
+
+  // One-click ↺ reset restores original pinnedUrl!
+  await keeper.resetPinnedUrl({ pinnedId: driftedItem.pinnedId });
+  assert.equal(env.tabs.get(1).url, "https://example.test/0");
+  model = await keeper.model();
+  assert.equal(model.pinnedLayout.find(n => n.type === "folder").items[0].drifted, false);
+
+  // Click × (sleepPinned) -> closes Chrome tab, keeps entry in original folder as sleeping=true!
+  await keeper.sleepPinned({ pinnedId: driftedItem.pinnedId });
+  assert.equal(env.tabs.has(1), false);
+  model = await keeper.model();
+  const folderAfterSleep = model.pinnedLayout.find(n => n.type === "folder" && n.folder.id === folder.id);
+  assert.equal(folderAfterSleep.items.length, 1);
+  assert.equal(folderAfterSleep.items[0].sleeping, true);
+  assert.equal(folderAfterSleep.items[0].tabId, null);
+  assert.equal(folderAfterSleep.items[0].pinnedUrl, "https://example.test/0");
+
+  // Click sleeping entry -> wakes immediately in original folder as pinned tab!
+  const woken = await keeper.wakePinned({ pinnedId: driftedItem.pinnedId });
+  assert.equal(woken.woken, true);
+  assert.equal(env.tabs.get(woken.tabId).pinned, true);
+  assert.equal(env.tabs.get(woken.tabId).url, "https://example.test/0");
+  model = await keeper.model();
+  const folderAfterWake = model.pinnedLayout.find(n => n.type === "folder" && n.folder.id === folder.id);
+  assert.equal(folderAfterWake.items[0].sleeping, false);
+  assert.equal(folderAfterWake.items[0].tabId, woken.tabId);
+
+  // True "取消固定 / 移出 Pinned" removes entry from Pinned and unpins Chrome tab
+  await keeper.unpinPinned({ pinnedId: driftedItem.pinnedId });
+  assert.equal(env.tabs.get(woken.tabId).pinned, false);
+  model = await keeper.model();
+  assert.equal(model.pinnedLayout.find(n => n.type === "folder" && n.folder.id === folder.id).items.length, 0);
+});
+
+test("1.4.1 Today 一键 Clear + 5 秒撤销 Toast 完整按原顺序恢复（不触碰其他窗口/Pinned/Favorites）", async () => {
+  const env = fixture([
+    { id: 1, index: 0, windowId: 1, title: "Fav Tab", url: "https://example.test/fav", pinned: true, active: true, audible: false, status: "complete", lastAccessed: START },
+    { id: 2, index: 1, windowId: 1, title: "Pinned Tab", url: "https://example.test/pin", pinned: true, active: false, audible: false, status: "complete", lastAccessed: START },
+    { id: 3, index: 2, windowId: 1, title: "Today A", url: "https://example.test/a", pinned: false, active: false, audible: false, status: "complete", lastAccessed: START },
+    { id: 4, index: 3, windowId: 1, title: "Today B", url: "https://example.test/b", pinned: false, active: false, audible: false, status: "complete", lastAccessed: START },
+    { id: 5, index: 4, windowId: 1, title: "Today C", url: "https://example.test/c", pinned: false, active: false, audible: false, status: "complete", lastAccessed: START },
+    { id: 6, index: 0, windowId: 2, title: "Other Window Today", url: "https://example.test/win2", pinned: false, active: false, audible: false, status: "complete", lastAccessed: START }
+  ]);
+  const keeper = env.newKeeper();
+  await keeper.init();
+  await keeper.addFavorite({ tabId: 1 });
+  await keeper.rename(4, "重要临时页 B");
+
+  const clearRes = await keeper.clearToday({ windowId: 1 });
+  assert.equal(clearRes.closed, 3);
+  assert.equal(clearRes.failed, 0);
+  assert.ok(clearRes.batchId);
+  assert.equal(clearRes.expiresAt, START + UNDO_CLEAR_WINDOW_MS);
+
+  // Favorites, Pinned, and Window 2 Today tab are untouched!
+  assert.equal(env.tabs.has(1), true);
+  assert.equal(env.tabs.has(2), true);
+  assert.equal(env.tabs.has(6), true);
+  assert.equal(env.tabs.has(3), false);
+  assert.equal(env.tabs.has(4), false);
+  assert.equal(env.tabs.has(5), false);
+
+  let model = await keeper.model();
+  assert.equal(model.undoClear.count, 3);
+  assert.equal(model.archives.length, 3);
+
+  // Undo within 5 seconds -> restores all 3 tabs in exact original index order & cleans archive!
+  env.advance(2500);
+  const undoRes = await keeper.undoClear(clearRes.batchId);
+  assert.equal(undoRes.restored, 3);
+
+  const win1Today = [...env.tabs.values()]
+    .filter(t => t.windowId === 1 && !t.pinned)
+    .sort((a, b) => a.index - b.index);
+  assert.deepEqual(win1Today.map(t => t.url), [
+    "https://example.test/a",
+    "https://example.test/b",
+    "https://example.test/c"
+  ]);
+  assert.deepEqual(win1Today.map(t => t.index), [2, 3, 4]);
+
+  model = await keeper.model();
+  assert.equal(model.undoClear, null);
+  assert.equal(model.archives.length, 0);
+  assert.equal(keeper.state.aliases["https://example.test/b"], "重要临时页 B");
+
+  // Clear again and verify expiration after >6s
+  const clearRes2 = await keeper.clearToday({ windowId: 1 });
+  env.advance(7000);
+  await assert.rejects(() => keeper.undoClear(clearRes2.batchId), /已过/);
+});
+
+test("1.4.1 左缘热区常量与 Cmd+K 模糊搜索评分校验", () => {
+  assert.equal(EDGE_HIT_WIDTH, 14);
+  assert.equal(HOVER_PEEK_DELAY, 120);
+  assert.ok(fuzzyScore("gh", "GitHub Dashboard") > 0);
+  assert.ok(fuzzyScore("clear", "一键 Clear 清空当前窗口临时标签") > fuzzyScore("clr", "一键 Clear 清空当前窗口临时标签"));
+  assert.equal(fuzzyScore("xyznotfound", "Design System Notes"), 0);
 });

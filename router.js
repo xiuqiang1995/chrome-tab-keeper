@@ -63,7 +63,7 @@ export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
       await api.sidePanel.open({ windowId });
       return { opened: true };
     }
-    const data = await keeper.handle(message);
+    const data = await keeper.handle(message, sender);
     if (!READ_ONLY_TYPES.has(message.type)) scheduleBroadcast();
     return data;
   }

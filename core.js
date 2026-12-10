@@ -1,8 +1,11 @@
 export const STORAGE_KEY = "tabKeeperState";
 export const ALARM_NAME = "tab-keeper-sweep";
 export const DEFAULT_HOURS = 12;
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
+export const APP_VERSION = "1.4.1";
 export const HOVER_PEEK_DELAY = 120;
+export const EDGE_HIT_WIDTH = 14;
+export const UNDO_CLEAR_WINDOW_MS = 5000;
 export const DRAWER_MODES = ["edge", "rail"];
 export const DEFAULT_DRAWER_WIDTH = 300;
 export const MIN_DRAWER_WIDTH = 260;
@@ -28,6 +31,7 @@ export function freshState() {
     live: {},
     activeByWindow: {},
     aliases: {},
+    favorites: [],
     folders: [],
     pinnedItems: [],
     archives: [],
@@ -112,6 +116,36 @@ export function safeFolderName(value) {
   return trimmed;
 }
 
+function makeStableId(prefix, seq) {
+  return `${prefix}-${seq}`;
+}
+
+export function normalizeFavorites(favoritesRaw) {
+  const favorites = [];
+  const seenIds = new Set();
+  let seq = 0;
+  for (const item of Array.isArray(favoritesRaw) ? favoritesRaw : []) {
+    if (!item || typeof item !== "object") continue;
+    const pinnedUrl = typeof item.pinnedUrl === "string" && item.pinnedUrl
+      ? item.pinnedUrl
+      : (typeof item.url === "string" ? item.url : "");
+    const url = typeof item.url === "string" && item.url ? item.url : pinnedUrl;
+    if (!pinnedUrl) continue;
+    let id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : makeStableId("fav", ++seq);
+    while (seenIds.has(id)) id = makeStableId("fav", ++seq);
+    seenIds.add(id);
+    favorites.push({
+      id,
+      tabId: Number.isInteger(item.tabId) ? item.tabId : null,
+      pinnedUrl,
+      url,
+      title: typeof item.title === "string" ? item.title.slice(0, 200) : "",
+      favIconUrl: typeof item.favIconUrl === "string" ? item.favIconUrl : ""
+    });
+  }
+  return favorites;
+}
+
 export function normalizeFoldersAndPinned(foldersRaw, pinnedItemsRaw) {
   const folders = [];
   const folderIds = new Set();
@@ -129,26 +163,46 @@ export function normalizeFoldersAndPinned(foldersRaw, pinnedItemsRaw) {
   }
 
   const seenFolders = new Set();
+  const seenPinnedIds = new Set();
+  let seq = 0;
+  const normalizeEntry = (raw) => {
+    const pinnedUrl = typeof raw.pinnedUrl === "string" && raw.pinnedUrl
+      ? raw.pinnedUrl
+      : (typeof raw.url === "string" ? raw.url : "");
+    const url = typeof raw.url === "string" && raw.url ? raw.url : pinnedUrl;
+    let id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : makeStableId("pin", ++seq);
+    while (seenPinnedIds.has(id)) id = makeStableId("pin", ++seq);
+    seenPinnedIds.add(id);
+    const tabId = Number.isInteger(raw.tabId) ? raw.tabId : null;
+    return {
+      id,
+      tabId,
+      pinnedUrl,
+      url,
+      title: typeof raw.title === "string" ? raw.title.slice(0, 200) : "",
+      favIconUrl: typeof raw.favIconUrl === "string" ? raw.favIconUrl : "",
+      sleeping: typeof raw.sleeping === "boolean" ? raw.sleeping : tabId === null
+    };
+  };
+
   const pinnedItems = [];
   for (const node of Array.isArray(pinnedItemsRaw) ? pinnedItemsRaw : []) {
     if (!node || typeof node !== "object") continue;
-    if (node.type === "tab" && typeof node.url === "string") {
-      pinnedItems.push({
-        type: "tab",
-        tabId: Number.isInteger(node.tabId) ? node.tabId : null,
-        url: node.url
-      });
+    if (node.type === "tab" && (typeof node.url === "string" || typeof node.pinnedUrl === "string")) {
+      const entry = normalizeEntry(node);
+      if (!entry.pinnedUrl && !entry.url) continue;
+      pinnedItems.push({ type: "tab", ...entry });
     } else if (node.type === "folder" && typeof node.folderId === "string" && folderIds.has(node.folderId) && !seenFolders.has(node.folderId)) {
       seenFolders.add(node.folderId);
       const items = [];
       for (const child of Array.isArray(node.items) ? node.items : []) {
-        if (!child || typeof child !== "object" || typeof child.url !== "string") continue;
+        if (!child || typeof child !== "object") continue;
         // Strict single-level guarantee: folders cannot contain nested folders.
         if (child.type === "folder") continue;
-        items.push({
-          tabId: Number.isInteger(child.tabId) ? child.tabId : null,
-          url: child.url
-        });
+        if (typeof child.url !== "string" && typeof child.pinnedUrl !== "string") continue;
+        const entry = normalizeEntry(child);
+        if (!entry.pinnedUrl && !entry.url) continue;
+        items.push(entry);
       }
       pinnedItems.push({ type: "folder", folderId: node.folderId, items });
     }
@@ -167,7 +221,7 @@ export function migrateState(raw) {
   if (!raw) {
     return { state: freshState(), migratedFrom: null };
   }
-  if (typeof raw !== "object" || ![1, 2, 3].includes(raw.version)) {
+  if (typeof raw !== "object" || ![1, 2, 3, 4].includes(raw.version)) {
     throw new Error("数据版本不兼容，已停止自动清理。");
   }
   const migratedFrom = raw.version < SCHEMA_VERSION ? raw.version : null;
@@ -186,6 +240,7 @@ export function migrateState(raw) {
       : DEFAULT_DRAWER_WIDTH
   };
 
+  const favorites = normalizeFavorites(raw.favorites);
   const { folders, pinnedItems } = normalizeFoldersAndPinned(raw.folders, raw.pinnedItems);
 
   const aliases = {};
@@ -204,6 +259,7 @@ export function migrateState(raw) {
     live: raw.live && typeof raw.live === "object" ? structuredClone(raw.live) : {},
     activeByWindow: raw.activeByWindow && typeof raw.activeByWindow === "object" ? structuredClone(raw.activeByWindow) : {},
     aliases,
+    favorites,
     folders,
     pinnedItems,
     archives: Array.isArray(raw.archives) ? structuredClone(raw.archives) : [],
@@ -221,7 +277,7 @@ export function validateBackupPayload(payload) {
   if (payload.schema && payload.schema !== BACKUP_SCHEMA) {
     throw new Error("不是有效的独页备份文件。");
   }
-  if (![1, 2, 3].includes(version)) {
+  if (![1, 2, 3, 4].includes(version)) {
     throw new Error("不支持的备份版本。");
   }
   const settings = payload.settings && typeof payload.settings === "object" ? payload.settings : {};
@@ -242,6 +298,10 @@ export function validateBackupPayload(payload) {
     }
   }
 
+  const favorites = normalizeFavorites(payload.favorites).map(item => ({
+    ...item,
+    tabId: null
+  }));
   const { folders, pinnedItems } = normalizeFoldersAndPinned(payload.folders, payload.pinnedItems);
 
   const archives = [];
@@ -265,6 +325,7 @@ export function validateBackupPayload(payload) {
   return {
     settings: normalizedSettings,
     aliases,
+    favorites,
     folders,
     pinnedItems,
     archives
@@ -283,4 +344,31 @@ export function renameKey(key, composing) {
   if (key === "Enter") return "save";
   if (key === "Escape") return "cancel";
   return "";
+}
+
+export function fuzzyScore(query, text) {
+  if (!query) return 1;
+  if (!text) return 0;
+  const q = query.toLowerCase();
+  const t = text.toLowerCase();
+  if (t === q) return 1000;
+  if (t.startsWith(q)) return 600 - (t.length - q.length) * 0.1;
+  const idx = t.indexOf(q);
+  if (idx >= 0) return 400 - idx * 2 - (t.length - q.length) * 0.1;
+
+  // Subsequence match
+  let qi = 0;
+  let score = 0;
+  let streak = 0;
+  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+    if (t[ti] === q[qi]) {
+      qi++;
+      streak++;
+      const boundary = ti === 0 || /[\s\-_/.:#]/.test(t[ti - 1]);
+      score += 10 + streak * 4 + (boundary ? 8 : 0);
+    } else {
+      streak = 0;
+    }
+  }
+  return qi === q.length ? Math.max(1, score - (t.length - q.length) * 0.05) : 0;
 }

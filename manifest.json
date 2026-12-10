@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "独页 · Tab Keeper",
-  "version": "1.4.0",
-  "description": "Arc 风格左侧可缩抽屉与原生侧栏双模融合：支持 Pinned 单层文件夹、快捷固定、闲置自动归档与本地备份恢复。",
+  "version": "1.4.1",
+  "description": "Arc 风格左侧可缩抽屉与原生侧栏双模融合：支持 Favorites 宫格、Pinned 休眠与原址复位、Today 一键清空撤销及 Cmd+K 命令条。",
   "minimum_chrome_version": "121",
   "icons": {
     "16": "icons/icon-16.png",

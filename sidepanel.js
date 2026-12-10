@@ -74,6 +74,20 @@
     transport
   });
 
+  // Global Cmd+K / Ctrl+K inside native Side Panel
+  window.addEventListener("keydown", event => {
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (event.code === "KeyK" || event.key.toLowerCase() === "k")
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      view.togglePalette();
+    }
+  }, true);
+
   function readLayout() {
     chrome.sidePanel?.getLayout?.().then(layout => {
       view.setSide(layout?.side || "left");

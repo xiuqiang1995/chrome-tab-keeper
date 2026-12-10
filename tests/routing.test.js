@@ -128,3 +128,33 @@ test("Route C 双模路由与 Port 实时广播：普通页切换抽屉、受保
   assert.equal(env.hub.toggleSurfaceForTab(env.tabs.get(1)), "sidepanel-fallback");
   assert.equal(env.sidePanelOpens.length, 2);
 });
+
+test("1.4.1 双模 Port 同步：Favorites / Pinned 休眠 / Clear+Undo 在抽屉与原生侧栏实时一致", async () => {
+  const env = makeEnv();
+  env.tabs.set(3, { id: 3, index: 2, windowId: 1, url: "https://example.test/today", title: "Today Page", pinned: false, active: false, status: "complete", lastAccessed: 1900000000000 });
+  const contentPort = makePort({ tab: { id: 1, windowId: 1, incognito: false } });
+  const sidePanelPort = makePort({ tab: null });
+  env.hub.attachPort(contentPort);
+  env.hub.attachPort(sidePanelPort);
+  await env.enqueue(async () => {});
+
+  // Add tab 1 to Favorites from content drawer -> Side Panel sees it immediately
+  contentPort.emitMessage({ requestId: 11, type: "addFavorite", tabId: 1 });
+  await new Promise(r => setTimeout(r, 20));
+  let spState = sidePanelPort.messages.filter(m => m.type === "state").at(-1).data;
+  assert.equal(spState.favorites.length, 1);
+  assert.equal(spState.favorites[0].loaded, true);
+
+  // Clear Today from Side Panel -> Drawer receives undoClear state immediately!
+  sidePanelPort.emitMessage({ requestId: 12, type: "clearToday", windowId: 1 });
+  await new Promise(r => setTimeout(r, 20));
+  let drawerState = contentPort.messages.filter(m => m.type === "state").at(-1).data;
+  assert.equal(drawerState.undoClear.count, 1);
+
+  // Undo Clear from content drawer -> Side Panel receives restored tab & cleared undo state!
+  contentPort.emitMessage({ requestId: 13, type: "undoClear", batchId: drawerState.undoClear.id });
+  await new Promise(r => setTimeout(r, 20));
+  spState = sidePanelPort.messages.filter(m => m.type === "state").at(-1).data;
+  assert.equal(spState.undoClear, null);
+  assert.equal(spState.tabs.some(t => t.url === "https://example.test/today"), true);
+});

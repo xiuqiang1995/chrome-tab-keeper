@@ -1,8 +1,10 @@
 import {
   ALARM_NAME,
+  APP_VERSION,
   BACKUP_SCHEMA,
   SCHEMA_VERSION,
   STORAGE_KEY,
+  UNDO_CLEAR_WINDOW_MS,
   eligible,
   isProtectedUrl,
   lastUsed,
@@ -24,6 +26,7 @@ export class Keeper {
     this.signals = new Map();
     this.activeByWindow = new Map();
     this.state = null;
+    this.lastClear = null;
   }
 
   signal(tabId) {
@@ -65,60 +68,171 @@ export class Keeper {
     };
   }
 
+  makePinnedEntry(tab, pinnedUrlOverride = null, idOverride = null) {
+    const url = tab.url || "";
+    return {
+      id: idOverride || this.uuid(),
+      tabId: tab.id,
+      pinnedUrl: pinnedUrlOverride || url,
+      url,
+      title: tab.title || "",
+      favIconUrl: tab.favIconUrl || "",
+      sleeping: false
+    };
+  }
+
+  findFavoriteByTabId(tabId) {
+    return (this.state.favorites || []).find(item => item.tabId === tabId) || null;
+  }
+
+  findFavoriteById(favoriteId) {
+    return (this.state.favorites || []).find(item => item.id === favoriteId) || null;
+  }
+
+  findPinnedEntry({ pinnedId = null, tabId = null } = {}) {
+    for (let i = 0; i < this.state.pinnedItems.length; i++) {
+      const node = this.state.pinnedItems[i];
+      if (node.type === "tab") {
+        if ((pinnedId && node.id === pinnedId) || (tabId != null && node.tabId === tabId)) {
+          return { entry: node, folderId: null, nodeIndex: i, itemIndex: -1 };
+        }
+      } else if (node.type === "folder") {
+        for (let j = 0; j < node.items.length; j++) {
+          const item = node.items[j];
+          if ((pinnedId && item.id === pinnedId) || (tabId != null && item.tabId === tabId)) {
+            return { entry: item, folderId: node.folderId, nodeIndex: i, itemIndex: j };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  removeFavoriteByTabId(tabId) {
+    const before = this.state.favorites.length;
+    this.state.favorites = this.state.favorites.filter(item => item.tabId !== tabId);
+    return this.state.favorites.length !== before;
+  }
+
   reconcilePinned(tabs, restarted = false) {
     const livePinned = tabs.filter(tab => tab.pinned);
     const liveById = new Map(livePinned.map(tab => [tab.id, tab]));
     const matchedIds = new Set();
-    const before = JSON.stringify({ folders: this.state.folders, pinnedItems: this.state.pinnedItems });
+    const before = JSON.stringify({
+      favorites: this.state.favorites,
+      folders: this.state.folders,
+      pinnedItems: this.state.pinnedItems
+    });
 
-    const resolveRef = (ref, allowIdMatch) => {
-      if (allowIdMatch && ref.tabId != null && liveById.has(ref.tabId) && !matchedIds.has(ref.tabId)) {
+    const allowId = !restarted;
+
+    const matchById = (ref) => {
+      if (allowId && ref.tabId != null && liveById.has(ref.tabId) && !matchedIds.has(ref.tabId)) {
         const tab = liveById.get(ref.tabId);
         matchedIds.add(tab.id);
-        return { tabId: tab.id, url: tab.url || ref.url };
+        return tab;
       }
       return null;
     };
 
-    const resolveByUrl = (ref) => {
-      if (!ref.url) return null;
-      const tab = livePinned.find(item => !matchedIds.has(item.id) && item.url === ref.url);
+    const matchByUrl = (ref) => {
+      const targets = [ref.url, ref.pinnedUrl].filter(Boolean);
+      if (!targets.length) return null;
+      const tab = livePinned.find(item => !matchedIds.has(item.id) && targets.includes(item.url));
       if (!tab) return null;
       matchedIds.add(tab.id);
-      return { tabId: tab.id, url: tab.url };
+      return tab;
     };
 
-    const allowId = !restarted;
-    const folderIds = new Set(this.state.folders.map(folder => folder.id));
+    // Reconcile Favorites first (never drop unloaded/sleeping favorites!)
+    const stagedFavs = (this.state.favorites || []).map(fav => ({
+      raw: fav,
+      resolved: matchById(fav)
+    }));
+    const nextFavorites = [];
+    for (const item of stagedFavs) {
+      const tab = item.resolved || matchByUrl(item.raw);
+      const pinnedUrl = item.raw.pinnedUrl || item.raw.url || tab?.url || "";
+      if (!pinnedUrl) continue;
+      if (tab) {
+        nextFavorites.push({
+          id: item.raw.id || this.uuid(),
+          tabId: tab.id,
+          pinnedUrl,
+          url: tab.url || pinnedUrl,
+          title: tab.title || item.raw.title || "",
+          favIconUrl: tab.favIconUrl || item.raw.favIconUrl || ""
+        });
+      } else {
+        nextFavorites.push({
+          id: item.raw.id || this.uuid(),
+          tabId: null,
+          pinnedUrl,
+          url: pinnedUrl,
+          title: item.raw.title || "",
+          favIconUrl: item.raw.favIconUrl || ""
+        });
+      }
+    }
+    this.state.favorites = nextFavorites;
 
     // Pass 1: exact tabId match across top-level tabs and folder items.
+    const folderIds = new Set(this.state.folders.map(folder => folder.id));
     const staged = [];
     for (const node of this.state.pinnedItems) {
       if (node.type === "tab") {
-        const resolved = resolveRef(node, allowId);
-        staged.push({ type: "tab", resolved, raw: node });
+        staged.push({ type: "tab", resolved: matchById(node), raw: node });
       } else if (node.type === "folder" && folderIds.has(node.folderId)) {
         const stagedChildren = (node.items || []).map(child => ({
-          resolved: resolveRef(child, allowId),
+          resolved: matchById(child),
           raw: child
         }));
         staged.push({ type: "folder", folderId: node.folderId, children: stagedChildren });
       }
     }
 
-    // Pass 2: URL fallback match for browser restarts / imported layouts.
+    const bindOrSleep = (raw, resolved) => {
+      const tab = resolved || matchByUrl(raw);
+      const pinnedUrl = raw.pinnedUrl || raw.url || tab?.url || "";
+      if (tab) {
+        return {
+          id: raw.id || this.uuid(),
+          tabId: tab.id,
+          pinnedUrl,
+          url: tab.url || pinnedUrl,
+          title: tab.title || raw.title || "",
+          favIconUrl: tab.favIconUrl || raw.favIconUrl || "",
+          sleeping: false
+        };
+      }
+      // Preserve Sleeping Pinned entries in-place when they have a valid URL!
+      if (pinnedUrl) {
+        return {
+          id: raw.id || this.uuid(),
+          tabId: null,
+          pinnedUrl,
+          url: pinnedUrl,
+          title: raw.title || "",
+          favIconUrl: raw.favIconUrl || "",
+          sleeping: true
+        };
+      }
+      return null;
+    };
+
+    // Pass 2: URL fallback match for browser restarts / imported layouts; unmatched stay sleeping.
     const nextPinnedItems = [];
     const seenFolderIds = new Set();
     for (const entry of staged) {
       if (entry.type === "tab") {
-        const bound = entry.resolved || resolveByUrl(entry.raw);
-        if (bound) nextPinnedItems.push({ type: "tab", tabId: bound.tabId, url: bound.url });
+        const bound = bindOrSleep(entry.raw, entry.resolved);
+        if (bound) nextPinnedItems.push({ type: "tab", ...bound });
       } else if (entry.type === "folder" && !seenFolderIds.has(entry.folderId)) {
         seenFolderIds.add(entry.folderId);
         const items = [];
         for (const child of entry.children) {
-          const bound = child.resolved || resolveByUrl(child.raw);
-          if (bound) items.push({ tabId: bound.tabId, url: bound.url });
+          const bound = bindOrSleep(child.raw, child.resolved);
+          if (bound) items.push(bound);
         }
         nextPinnedItems.push({ type: "folder", folderId: entry.folderId, items });
       }
@@ -132,31 +246,37 @@ export class Keeper {
       }
     }
 
-    // Append any newly pinned live tabs not yet in pinnedItems (preserves native order).
+    // Append any newly pinned live tabs not yet in favorites or pinnedItems (preserves native order).
     for (const tab of livePinned) {
       if (!matchedIds.has(tab.id)) {
         matchedIds.add(tab.id);
-        nextPinnedItems.push({ type: "tab", tabId: tab.id, url: tab.url || "" });
+        nextPinnedItems.push({ type: "tab", ...this.makePinnedEntry(tab) });
       }
     }
 
     this.state.pinnedItems = nextPinnedItems;
-    const after = JSON.stringify({ folders: this.state.folders, pinnedItems: this.state.pinnedItems });
+    const after = JSON.stringify({
+      favorites: this.state.favorites,
+      folders: this.state.folders,
+      pinnedItems: this.state.pinnedItems
+    });
     return before !== after;
   }
 
-  removeTabFromPinnedLayout(tabId) {
+  removeTabFromPinnedLayout(tabId, pinnedId = null) {
     let removed = false;
     const next = [];
     for (const node of this.state.pinnedItems) {
       if (node.type === "tab") {
-        if (node.tabId === tabId) {
+        if ((tabId != null && node.tabId === tabId) || (pinnedId && node.id === pinnedId)) {
           removed = true;
           continue;
         }
         next.push(node);
       } else if (node.type === "folder") {
-        const filtered = node.items.filter(item => item.tabId !== tabId);
+        const filtered = node.items.filter(item =>
+          !((tabId != null && item.tabId === tabId) || (pinnedId && item.id === pinnedId))
+        );
         if (filtered.length !== node.items.length) removed = true;
         next.push({ ...node, items: filtered });
       }
@@ -167,6 +287,9 @@ export class Keeper {
 
   flattenPinnedTabIds() {
     const ids = [];
+    for (const fav of this.state.favorites || []) {
+      if (fav.tabId != null) ids.push(fav.tabId);
+    }
     for (const node of this.state.pinnedItems) {
       if (node.type === "tab" && node.tabId != null) ids.push(node.tabId);
       else if (node.type === "folder") {
@@ -240,6 +363,10 @@ export class Keeper {
     await this.api.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: false });
   }
 
+  resolveAlias(url, pinnedUrl = "") {
+    return this.state.aliases[url] || (pinnedUrl ? this.state.aliases[pinnedUrl] : "") || "";
+  }
+
   async model() {
     const tabs = (await this.api.tabs.query({})).filter(tab => !tab.incognito);
     let changed = false;
@@ -255,52 +382,131 @@ export class Keeper {
     const togglePinShortcut = commands.find(command => command.name === "toggle-pin")?.shortcut || "";
     const toggleDrawerShortcut = commands.find(command => command.name === "toggle-drawer")?.shortcut || "";
     const windowNumbers = new Map([...new Set(tabs.map(tab => tab.windowId))].map((windowId, index) => [windowId, index + 1]));
+    const tabsById = new Map(tabs.map(tab => [tab.id, tab]));
+
+    const favoriteByTabId = new Map();
+    const favorites = (this.state.favorites || []).map(fav => {
+      const liveTab = fav.tabId != null ? tabsById.get(fav.tabId) : null;
+      if (liveTab) favoriteByTabId.set(liveTab.id, fav.id);
+      const currentUrl = liveTab?.url || fav.pinnedUrl || fav.url;
+      const drifted = Boolean(liveTab && fav.pinnedUrl && currentUrl !== fav.pinnedUrl);
+      return {
+        id: fav.id,
+        tabId: liveTab ? liveTab.id : null,
+        windowId: liveTab ? liveTab.windowId : null,
+        pinnedUrl: fav.pinnedUrl || fav.url,
+        url: currentUrl,
+        title: liveTab?.title || fav.title || fav.pinnedUrl || "无标题",
+        alias: this.resolveAlias(currentUrl, fav.pinnedUrl),
+        favIconUrl: liveTab?.favIconUrl || fav.favIconUrl || "",
+        loaded: Boolean(liveTab),
+        sleeping: !liveTab,
+        active: Boolean(liveTab?.active),
+        drifted
+      };
+    });
 
     const folderByTabId = new Map();
+    const pinnedMetaByTabId = new Map();
     const folderMap = new Map(this.state.folders.map(folder => [folder.id, folder]));
+
+    const serializePinnedEntry = (entry, folderId = null) => {
+      const liveTab = entry.tabId != null ? tabsById.get(entry.tabId) : null;
+      const currentUrl = liveTab?.url || entry.url || entry.pinnedUrl;
+      const pinnedUrl = entry.pinnedUrl || currentUrl;
+      const drifted = Boolean(liveTab && pinnedUrl && currentUrl !== pinnedUrl);
+      if (liveTab) {
+        if (folderId) folderByTabId.set(liveTab.id, folderId);
+        pinnedMetaByTabId.set(liveTab.id, { pinnedId: entry.id, pinnedUrl, drifted });
+      }
+      return {
+        pinnedId: entry.id,
+        tabId: liveTab ? liveTab.id : null,
+        windowId: liveTab ? liveTab.windowId : null,
+        folderId,
+        sleeping: !liveTab,
+        active: Boolean(liveTab?.active),
+        pinnedUrl,
+        url: currentUrl,
+        title: liveTab?.title || entry.title || pinnedUrl || "无标题",
+        alias: this.resolveAlias(currentUrl, pinnedUrl),
+        favIconUrl: liveTab?.favIconUrl || entry.favIconUrl || "",
+        drifted
+      };
+    };
+
     const pinnedLayout = [];
     for (const node of this.state.pinnedItems) {
-      if (node.type === "tab" && node.tabId != null) {
-        pinnedLayout.push({ type: "tab", tabId: node.tabId });
+      if (node.type === "tab") {
+        pinnedLayout.push({
+          type: "tab",
+          ...serializePinnedEntry(node, null)
+        });
       } else if (node.type === "folder" && folderMap.has(node.folderId)) {
+        const items = [];
         const tabIds = [];
         for (const item of node.items) {
-          if (item.tabId != null) {
-            folderByTabId.set(item.tabId, node.folderId);
-            tabIds.push(item.tabId);
-          }
+          const serialized = serializePinnedEntry(item, node.folderId);
+          items.push(serialized);
+          if (serialized.tabId != null) tabIds.push(serialized.tabId);
         }
         pinnedLayout.push({
           type: "folder",
           folder: structuredClone(folderMap.get(node.folderId)),
-          tabIds
+          tabIds,
+          items
         });
       }
     }
 
+    const now = this.now();
+    let undoClear = null;
+    if (this.lastClear) {
+      if (now < this.lastClear.expiresAt) {
+        undoClear = {
+          id: this.lastClear.id,
+          count: this.lastClear.items.length,
+          windowId: this.lastClear.windowId,
+          expiresAt: this.lastClear.expiresAt,
+          remainingMs: Math.max(0, this.lastClear.expiresAt - now)
+        };
+      } else {
+        this.lastClear = null;
+      }
+    }
+
     return {
-      version: "1.4.0",
+      version: APP_VERSION,
       schemaVersion: this.state.version,
       settings: structuredClone(this.state.settings),
+      favorites,
       folders: structuredClone(this.state.folders),
       pinnedLayout,
-      tabs: tabs.map(tab => ({
-        id: tab.id,
-        windowId: tab.windowId,
-        pinned: tab.pinned,
-        active: tab.active,
-        windowNumber: windowNumbers.get(tab.windowId),
-        url: tab.url || "",
-        title: tab.title || "无标题",
-        favIconUrl: tab.favIconUrl || "",
-        alias: this.state.aliases[tab.url] || "",
-        folderId: folderByTabId.get(tab.id) || null,
-        protectedPage: isProtectedUrl(tab.url),
-        lastUsed: lastUsed(tab, this.state.live[tab.id], this.signals.get(tab.id)),
-        protection: protectedReason(tab),
-        due: eligible(tab, this.state.live[tab.id], this.state.settings, this.now(), this.signals.get(tab.id))
-      })),
+      tabs: tabs.map(tab => {
+        const pinnedMeta = pinnedMetaByTabId.get(tab.id);
+        return {
+          id: tab.id,
+          windowId: tab.windowId,
+          pinned: tab.pinned,
+          active: tab.active,
+          windowNumber: windowNumbers.get(tab.windowId),
+          url: tab.url || "",
+          title: tab.title || "无标题",
+          favIconUrl: tab.favIconUrl || "",
+          alias: this.resolveAlias(tab.url || "", pinnedMeta?.pinnedUrl || ""),
+          folderId: folderByTabId.get(tab.id) || null,
+          favoriteId: favoriteByTabId.get(tab.id) || null,
+          pinnedId: pinnedMeta?.pinnedId || null,
+          pinnedUrl: pinnedMeta?.pinnedUrl || "",
+          drifted: Boolean(pinnedMeta?.drifted),
+          protectedPage: isProtectedUrl(tab.url),
+          lastUsed: lastUsed(tab, this.state.live[tab.id], this.signals.get(tab.id)),
+          protection: protectedReason(tab),
+          due: eligible(tab, this.state.live[tab.id], this.state.settings, now, this.signals.get(tab.id))
+        };
+      }),
       archives: structuredClone(this.state.archives),
+      undoClear,
       shortcut: togglePinShortcut,
       shortcuts: {
         toggleDrawer: toggleDrawerShortcut,
@@ -318,19 +524,42 @@ export class Keeper {
       this.remember(tab);
       const after = this.state.live[tabId];
       let layoutChanged = false;
+      const fav = this.findFavoriteByTabId(tabId);
       if (!tab.pinned) {
-        layoutChanged = this.removeTabFromPinnedLayout(tabId);
+        if (fav) {
+          this.removeFavoriteByTabId(tabId);
+          layoutChanged = true;
+        }
+        if (this.removeTabFromPinnedLayout(tabId)) {
+          layoutChanged = true;
+        }
       } else {
-        for (const node of this.state.pinnedItems) {
-          if (node.type === "tab" && node.tabId === tabId && node.url !== tab.url) {
-            node.url = tab.url || "";
+        if (fav) {
+          const nextUrl = tab.url || fav.url;
+          const nextTitle = tab.title || fav.title;
+          const nextIcon = tab.favIconUrl || fav.favIconUrl;
+          if (fav.url !== nextUrl || fav.title !== nextTitle || fav.favIconUrl !== nextIcon) {
+            fav.url = nextUrl;
+            fav.title = nextTitle;
+            fav.favIconUrl = nextIcon;
+            if (!fav.pinnedUrl && nextUrl) fav.pinnedUrl = nextUrl;
             layoutChanged = true;
-          } else if (node.type === "folder") {
-            for (const item of node.items) {
-              if (item.tabId === tabId && item.url !== tab.url) {
-                item.url = tab.url || "";
-                layoutChanged = true;
-              }
+          }
+        } else {
+          const found = this.findPinnedEntry({ tabId });
+          if (found) {
+            const { entry } = found;
+            const nextUrl = tab.url || entry.url;
+            const nextTitle = tab.title || entry.title;
+            const nextIcon = tab.favIconUrl || entry.favIconUrl;
+            if (entry.url !== nextUrl || entry.title !== nextTitle || entry.favIconUrl !== nextIcon || entry.sleeping) {
+              // Keep entry.pinnedUrl immutable so ↺ reset works after in-tab navigation!
+              entry.url = nextUrl;
+              entry.title = nextTitle;
+              entry.favIconUrl = nextIcon;
+              if (!entry.pinnedUrl && nextUrl) entry.pinnedUrl = nextUrl;
+              entry.sleeping = false;
+              layoutChanged = true;
             }
           }
         }
@@ -355,11 +584,28 @@ export class Keeper {
     const known = this.state.live[tabId];
     delete this.state.live[tabId];
     this.signals.delete(tabId);
-    const removedPinned = this.removeTabFromPinnedLayout(tabId);
+
+    // Arc behavior: closing a Favorite or Pinned Chrome tab puts it to SLEEP instead of deleting!
+    let stateChanged = false;
+    const fav = this.findFavoriteByTabId(tabId);
+    if (fav) {
+      fav.tabId = null;
+      fav.url = fav.pinnedUrl || fav.url;
+      stateChanged = true;
+    }
+
+    const foundPinned = this.findPinnedEntry({ tabId });
+    if (foundPinned) {
+      foundPinned.entry.tabId = null;
+      foundPinned.entry.sleeping = true;
+      foundPinned.entry.url = foundPinned.entry.pinnedUrl || foundPinned.entry.url;
+      stateChanged = true;
+    }
+
     for (const [windowId, activeId] of this.activeByWindow) {
       if (activeId === tabId) this.activeByWindow.delete(windowId);
     }
-    if (known || removedPinned) await this.save();
+    if (known || stateChanged) await this.save();
   }
 
   async togglePin(tabId) {
@@ -371,25 +617,317 @@ export class Keeper {
     this.signal(tab.id);
     this.remember(updated);
     if (!updated.pinned) {
+      this.removeFavoriteByTabId(tab.id);
       this.removeTabFromPinnedLayout(tab.id);
     } else {
       this.removeTabFromPinnedLayout(tab.id);
-      this.state.pinnedItems.push({ type: "tab", tabId: updated.id, url: updated.url || "" });
+      this.state.pinnedItems.push({ type: "tab", ...this.makePinnedEntry(updated) });
     }
     await this.save();
     await this.log("pin-toggled");
   }
 
-  async rename(tabId, title) {
-    if (typeof title !== "string" || title.length > 120) throw new Error("名称最多 120 个字。");
-    const tab = await this.api.tabs.get(tabId);
-    if (tab.incognito || !webUrl(tab.url)) throw new Error("只能重命名普通网页。");
-    if (title.trim()) this.state.aliases[tab.url] = title.trim();
-    else delete this.state.aliases[tab.url];
+  async sleepPinned({ pinnedId = null, tabId = null } = {}) {
+    const found = this.findPinnedEntry({ pinnedId, tabId });
+    if (!found) {
+      if (tabId != null) {
+        const fav = this.findFavoriteByTabId(tabId);
+        if (fav) return this.sleepFavorite({ favoriteId: fav.id });
+        await this.api.tabs.remove(tabId).catch(() => {});
+      }
+      return { slept: false };
+    }
+    const { entry } = found;
+    const liveTabId = entry.tabId;
+    if (liveTabId != null) {
+      try {
+        const liveTab = await this.api.tabs.get(liveTabId);
+        if (liveTab) {
+          if (!entry.pinnedUrl && liveTab.url) entry.pinnedUrl = liveTab.url;
+          if (liveTab.title) entry.title = liveTab.title;
+          if (liveTab.favIconUrl) entry.favIconUrl = liveTab.favIconUrl;
+        }
+      } catch {}
+    }
+    entry.tabId = null;
+    entry.sleeping = true;
+    entry.url = entry.pinnedUrl || entry.url;
+    await this.save();
+    if (liveTabId != null) {
+      await this.api.tabs.remove(liveTabId).catch(() => {});
+      delete this.state.live[liveTabId];
+      this.signals.delete(liveTabId);
+      await this.save();
+    }
+    await this.log("pinned-slept");
+    return { slept: true, pinnedId: entry.id };
+  }
+
+  async wakePinned({ pinnedId }) {
+    const found = this.findPinnedEntry({ pinnedId });
+    if (!found) throw new Error("固定标签不存在。");
+    const { entry } = found;
+    if (!entry.sleeping && entry.tabId != null) {
+      try {
+        const existing = await this.api.tabs.get(entry.tabId);
+        await this.api.tabs.update(existing.id, { active: true });
+        await this.api.windows.update(existing.windowId, { focused: true }).catch(() => {});
+        return { tabId: existing.id, woken: false };
+      } catch {}
+    }
+    const targetUrl = entry.pinnedUrl || entry.url;
+    if (!targetUrl) throw new Error("没有可恢复的地址。");
+    const created = await this.api.tabs.create({ url: targetUrl, pinned: true, active: true });
+    entry.tabId = created.id;
+    entry.sleeping = false;
+    entry.url = created.url || targetUrl;
+    if (created.title && created.title !== "Original") entry.title = created.title;
+    if (created.favIconUrl) entry.favIconUrl = created.favIconUrl;
+    this.signal(created.id);
+    this.remember(created, true);
+    await this.api.windows.update(created.windowId, { focused: true }).catch(() => {});
+    await this.syncPinnedChromeOrder();
+    await this.save();
+    await this.log("pinned-woken");
+    return { tabId: created.id, woken: true };
+  }
+
+  async resetPinnedUrl({ pinnedId = null, tabId = null } = {}) {
+    const found = this.findPinnedEntry({ pinnedId, tabId });
+    if (!found) throw new Error("未找到对应的固定标签。");
+    const { entry } = found;
+    const targetUrl = entry.pinnedUrl;
+    if (!targetUrl) throw new Error("该固定标签没有原始地址。");
+    if (entry.sleeping || entry.tabId == null) {
+      return this.wakePinned({ pinnedId: entry.id });
+    }
+    const updated = await this.api.tabs.update(entry.tabId, { url: targetUrl, active: true });
+    entry.url = targetUrl;
+    this.signal(updated.id);
+    this.remember(updated);
+    await this.api.windows.update(updated.windowId, { focused: true }).catch(() => {});
+    await this.save();
+    await this.log("pinned-reset-url");
+    return { tabId: updated.id, url: targetUrl };
+  }
+
+  async unpinPinned({ pinnedId = null, tabId = null } = {}) {
+    const found = this.findPinnedEntry({ pinnedId, tabId });
+    const liveTabId = found?.entry?.tabId ?? tabId;
+    this.removeTabFromPinnedLayout(liveTabId, found?.entry?.id || pinnedId);
+    if (liveTabId != null) {
+      try {
+        const updated = await this.api.tabs.update(liveTabId, { pinned: false });
+        this.signal(liveTabId);
+        this.remember(updated);
+      } catch {}
+    }
+    await this.save();
+    await this.log("pinned-unpinned");
+    return { unpinned: true };
+  }
+
+  async addFavorite({ tabId = null, pinnedId = null, url = null, title = "", favIconUrl = "", index = null } = {}) {
+    let favEntry;
+    if (pinnedId != null) {
+      const found = this.findPinnedEntry({ pinnedId });
+      if (!found) throw new Error("未找到固定标签。");
+      const { entry } = found;
+      const existing = this.state.favorites.find(f =>
+        (entry.tabId != null && f.tabId === entry.tabId) || (entry.pinnedUrl && f.pinnedUrl === entry.pinnedUrl)
+      );
+      this.removeTabFromPinnedLayout(entry.tabId, entry.id);
+      if (existing) {
+        if (entry.tabId != null) existing.tabId = entry.tabId;
+        await this.syncPinnedChromeOrder();
+        await this.save();
+        return existing;
+      }
+      favEntry = {
+        id: this.uuid(),
+        tabId: entry.tabId,
+        pinnedUrl: entry.pinnedUrl || entry.url,
+        url: entry.url || entry.pinnedUrl,
+        title: entry.title || "",
+        favIconUrl: entry.favIconUrl || ""
+      };
+    } else if (tabId != null) {
+      let tab = await this.api.tabs.get(tabId);
+      if (tab.incognito) throw new Error("无痕标签无法加入 Favorites。");
+      const existingFav = this.findFavoriteByTabId(tabId);
+      if (existingFav) return existingFav;
+      const existingPinned = this.findPinnedEntry({ tabId });
+      const preservedPinnedUrl = existingPinned?.entry?.pinnedUrl || tab.url || "";
+      if (!tab.pinned) {
+        tab = await this.api.tabs.update(tabId, { pinned: true });
+        this.signal(tabId);
+        this.remember(tab);
+      }
+      this.removeTabFromPinnedLayout(tabId);
+      favEntry = {
+        id: this.uuid(),
+        tabId: tab.id,
+        pinnedUrl: preservedPinnedUrl,
+        url: tab.url || preservedPinnedUrl,
+        title: tab.title || "",
+        favIconUrl: tab.favIconUrl || ""
+      };
+    } else if (url) {
+      const existing = this.state.favorites.find(f => f.pinnedUrl === url);
+      if (existing) return existing;
+      favEntry = {
+        id: this.uuid(),
+        tabId: null,
+        pinnedUrl: url,
+        url,
+        title: title || url,
+        favIconUrl: favIconUrl || ""
+      };
+    } else {
+      throw new Error("缺少要加入 Favorites 的标签。");
+    }
+
+    if (Number.isInteger(index) && index >= 0 && index <= this.state.favorites.length) {
+      this.state.favorites.splice(index, 0, favEntry);
+    } else {
+      this.state.favorites.push(favEntry);
+    }
+    await this.syncPinnedChromeOrder();
+    await this.save();
+    await this.log("favorite-added");
+    return structuredClone(favEntry);
+  }
+
+  async removeFavorite({ favoriteId, unpin = true } = {}) {
+    const idx = this.state.favorites.findIndex(item => item.id === favoriteId);
+    if (idx < 0) throw new Error("Favorite 不存在。");
+    const [removed] = this.state.favorites.splice(idx, 1);
+    if (unpin && removed.tabId != null) {
+      try {
+        const updated = await this.api.tabs.update(removed.tabId, { pinned: false });
+        this.signal(removed.tabId);
+        this.remember(updated);
+      } catch {}
+    }
+    await this.save();
+    await this.log("favorite-removed");
+    return { removed: true };
+  }
+
+  async moveFavoriteToPinned({ favoriteId }) {
+    const idx = this.state.favorites.findIndex(item => item.id === favoriteId);
+    if (idx < 0) throw new Error("Favorite 不存在。");
+    const [fav] = this.state.favorites.splice(idx, 1);
+    this.state.pinnedItems.unshift({
+      type: "tab",
+      id: this.uuid(),
+      tabId: fav.tabId,
+      pinnedUrl: fav.pinnedUrl || fav.url,
+      url: fav.url || fav.pinnedUrl,
+      title: fav.title || "",
+      favIconUrl: fav.favIconUrl || "",
+      sleeping: fav.tabId == null
+    });
+    await this.syncPinnedChromeOrder();
+    await this.save();
+    await this.log("favorite-moved-to-pinned");
+    return { moved: true };
+  }
+
+  async activateFavorite({ favoriteId }) {
+    const fav = this.findFavoriteById(favoriteId);
+    if (!fav) throw new Error("Favorite 不存在。");
+    if (fav.tabId != null) {
+      try {
+        const tab = await this.api.tabs.get(fav.tabId);
+        await this.api.tabs.update(tab.id, { active: true });
+        await this.api.windows.update(tab.windowId, { focused: true }).catch(() => {});
+        return { tabId: tab.id, woken: false };
+      } catch {
+        fav.tabId = null;
+      }
+    }
+    const targetUrl = fav.pinnedUrl || fav.url;
+    const created = await this.api.tabs.create({ url: targetUrl, pinned: true, active: true });
+    fav.tabId = created.id;
+    fav.url = created.url || targetUrl;
+    if (created.title && created.title !== "Original") fav.title = created.title;
+    if (created.favIconUrl) fav.favIconUrl = created.favIconUrl;
+    this.signal(created.id);
+    this.remember(created, true);
+    await this.api.windows.update(created.windowId, { focused: true }).catch(() => {});
+    await this.syncPinnedChromeOrder();
+    await this.save();
+    await this.log("favorite-woken");
+    return { tabId: created.id, woken: true };
+  }
+
+  async sleepFavorite({ favoriteId }) {
+    const fav = this.findFavoriteById(favoriteId);
+    if (!fav) throw new Error("Favorite 不存在。");
+    const liveTabId = fav.tabId;
+    fav.tabId = null;
+    fav.url = fav.pinnedUrl || fav.url;
+    await this.save();
+    if (liveTabId != null) {
+      await this.api.tabs.remove(liveTabId).catch(() => {});
+      delete this.state.live[liveTabId];
+      this.signals.delete(liveTabId);
+      await this.save();
+    }
+    await this.log("favorite-slept");
+    return { slept: true };
+  }
+
+  async resetFavoriteUrl({ favoriteId }) {
+    const fav = this.findFavoriteById(favoriteId);
+    if (!fav || !fav.pinnedUrl) throw new Error("Favorite 不存在。");
+    if (fav.tabId == null) return this.activateFavorite({ favoriteId });
+    const updated = await this.api.tabs.update(fav.tabId, { url: fav.pinnedUrl, active: true });
+    fav.url = fav.pinnedUrl;
+    this.signal(updated.id);
+    this.remember(updated);
+    await this.api.windows.update(updated.windowId, { focused: true }).catch(() => {});
+    await this.save();
+    await this.log("favorite-reset-url");
+    return { tabId: updated.id, url: fav.pinnedUrl };
+  }
+
+  async reorderFavorite({ favoriteId, targetId = null, after = false }) {
+    const fromIndex = this.state.favorites.findIndex(item => item.id === favoriteId);
+    if (fromIndex < 0) throw new Error("Favorite 不存在。");
+    if (targetId === favoriteId) return;
+    const [moved] = this.state.favorites.splice(fromIndex, 1);
+    let insertIndex = this.state.favorites.length;
+    if (targetId) {
+      const targetIndex = this.state.favorites.findIndex(item => item.id === targetId);
+      if (targetIndex >= 0) insertIndex = targetIndex + Number(after);
+    }
+    this.state.favorites.splice(insertIndex, 0, moved);
+    await this.syncPinnedChromeOrder();
     await this.save();
   }
 
-  async createFolder({ name = "新建文件夹", tabId = null } = {}) {
+  async rename(tabId, title, { pinnedId = null } = {}) {
+    if (typeof title !== "string" || title.length > 120) throw new Error("名称最多 120 个字。");
+    let targetUrl = "";
+    if (tabId != null) {
+      const tab = await this.api.tabs.get(tabId);
+      if (tab.incognito || !webUrl(tab.url)) throw new Error("只能重命名普通网页。");
+      targetUrl = tab.url;
+    } else if (pinnedId) {
+      const found = this.findPinnedEntry({ pinnedId });
+      if (!found || !webUrl(found.entry.pinnedUrl || found.entry.url)) throw new Error("只能重命名普通网页。");
+      targetUrl = found.entry.pinnedUrl || found.entry.url;
+    } else {
+      throw new Error("未找到要重命名的标签。");
+    }
+    if (title.trim()) this.state.aliases[targetUrl] = title.trim();
+    else delete this.state.aliases[targetUrl];
+    await this.save();
+  }
+
+  async createFolder({ name = "新建文件夹", tabId = null, pinnedId = null } = {}) {
     const folderName = safeFolderName(name);
     const folder = {
       id: this.uuid(),
@@ -403,15 +941,28 @@ export class Keeper {
     if (tabId != null) {
       let tab = await this.api.tabs.get(tabId);
       if (tab.incognito) throw new Error("无痕标签无法加入文件夹。");
+      const existing = this.findPinnedEntry({ tabId });
+      const preservedUrl = existing?.entry?.pinnedUrl || tab.url || "";
+      const preservedId = existing?.entry?.id || null;
       if (!tab.pinned) {
         tab = await this.api.tabs.update(tabId, { pinned: true });
         this.signal(tabId);
         this.remember(tab);
       }
+      this.removeFavoriteByTabId(tabId);
       const existingTopIndex = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.tabId === tabId);
       if (existingTopIndex >= 0) insertAt = existingTopIndex;
       this.removeTabFromPinnedLayout(tabId);
-      items.push({ tabId: tab.id, url: tab.url || "" });
+      items.push(this.makePinnedEntry(tab, preservedUrl, preservedId));
+    } else if (pinnedId != null) {
+      const found = this.findPinnedEntry({ pinnedId });
+      if (found) {
+        const entryCopy = structuredClone(found.entry);
+        const existingTopIndex = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.id === pinnedId);
+        if (existingTopIndex >= 0) insertAt = existingTopIndex;
+        this.removeTabFromPinnedLayout(entryCopy.tabId, entryCopy.id);
+        items.push(entryCopy);
+      }
     }
 
     this.state.folders.push(folder);
@@ -445,7 +996,7 @@ export class Keeper {
     let kept = 0;
     if (nodeIndex >= 0) {
       const node = this.state.pinnedItems[nodeIndex];
-      const replacement = node.items.map(item => ({ type: "tab", tabId: item.tabId, url: item.url }));
+      const replacement = node.items.map(item => ({ type: "tab", ...structuredClone(item) }));
       kept = replacement.length;
       this.state.pinnedItems.splice(nodeIndex, 1, ...replacement);
     }
@@ -456,21 +1007,42 @@ export class Keeper {
     return { kept };
   }
 
-  async moveToFolder({ tabId, folderId, anchorTabId = null, after = false }) {
+  async moveToFolder({ tabId = null, pinnedId = null, folderId, anchorTabId = null, anchorPinnedId = null, after = false }) {
     const folderNode = this.state.pinnedItems.find(node => node.type === "folder" && node.folderId === folderId);
     if (!folderNode) throw new Error("目标文件夹不存在。");
-    let tab = await this.api.tabs.get(tabId);
-    if (tab.incognito) throw new Error("无痕标签无法移入文件夹。");
-    if (!tab.pinned) {
-      tab = await this.api.tabs.update(tabId, { pinned: true });
-      this.signal(tabId);
-      this.remember(tab);
+
+    let entry;
+    if (tabId != null) {
+      let tab = await this.api.tabs.get(tabId);
+      if (tab.incognito) throw new Error("无痕标签无法移入文件夹。");
+      const existing = this.findPinnedEntry({ tabId });
+      const preservedUrl = existing?.entry?.pinnedUrl || tab.url || "";
+      const preservedId = existing?.entry?.id || null;
+      if (!tab.pinned) {
+        tab = await this.api.tabs.update(tabId, { pinned: true });
+        this.signal(tabId);
+        this.remember(tab);
+      }
+      if (anchorTabId === tabId) return;
+      this.removeFavoriteByTabId(tabId);
+      this.removeTabFromPinnedLayout(tabId);
+      entry = this.makePinnedEntry(tab, preservedUrl, preservedId);
+    } else if (pinnedId != null) {
+      const found = this.findPinnedEntry({ pinnedId });
+      if (!found) throw new Error("固定标签不存在。");
+      if (anchorPinnedId === pinnedId) return;
+      entry = structuredClone(found.entry);
+      this.removeTabFromPinnedLayout(entry.tabId, entry.id);
+    } else {
+      throw new Error("缺少要移动的标签。");
     }
-    if (anchorTabId === tabId) return;
-    this.removeTabFromPinnedLayout(tabId);
+
     const targetNode = this.state.pinnedItems.find(node => node.type === "folder" && node.folderId === folderId);
-    const entry = { tabId: tab.id, url: tab.url || "" };
-    if (anchorTabId != null) {
+    if (anchorPinnedId != null) {
+      const pos = targetNode.items.findIndex(item => item.id === anchorPinnedId);
+      if (pos >= 0) targetNode.items.splice(pos + Number(after), 0, entry);
+      else targetNode.items.push(entry);
+    } else if (anchorTabId != null) {
       const pos = targetNode.items.findIndex(item => item.tabId === anchorTabId);
       if (pos >= 0) targetNode.items.splice(pos + Number(after), 0, entry);
       else targetNode.items.push(entry);
@@ -481,15 +1053,31 @@ export class Keeper {
     await this.save();
   }
 
-  async removeFromFolder(tabId) {
-    const tab = await this.api.tabs.get(tabId);
-    if (tab.incognito) throw new Error("无痕标签无法操作。");
-    const folderIndex = this.state.pinnedItems.findIndex(
-      node => node.type === "folder" && node.items.some(item => item.tabId === tabId)
-    );
-    if (folderIndex < 0) return;
-    this.removeTabFromPinnedLayout(tabId);
-    this.state.pinnedItems.splice(folderIndex + 1, 0, { type: "tab", tabId: tab.id, url: tab.url || "" });
+  async removeFromFolder(tabId, pinnedId = null) {
+    let entry;
+    let folderIndex = -1;
+    if (tabId != null) {
+      const tab = await this.api.tabs.get(tabId);
+      if (tab.incognito) throw new Error("无痕标签无法操作。");
+      folderIndex = this.state.pinnedItems.findIndex(
+        node => node.type === "folder" && node.items.some(item => item.tabId === tabId)
+      );
+      if (folderIndex < 0) return;
+      const existing = this.findPinnedEntry({ tabId });
+      entry = this.makePinnedEntry(tab, existing?.entry?.pinnedUrl || tab.url, existing?.entry?.id || null);
+      this.removeTabFromPinnedLayout(tabId);
+    } else if (pinnedId != null) {
+      folderIndex = this.state.pinnedItems.findIndex(
+        node => node.type === "folder" && node.items.some(item => item.id === pinnedId)
+      );
+      if (folderIndex < 0) return;
+      const existing = this.findPinnedEntry({ pinnedId });
+      entry = structuredClone(existing.entry);
+      this.removeTabFromPinnedLayout(entry.tabId, entry.id);
+    } else {
+      return;
+    }
+    this.state.pinnedItems.splice(folderIndex + 1, 0, { type: "tab", ...entry });
     await this.syncPinnedChromeOrder();
     await this.save();
   }
@@ -503,6 +1091,9 @@ export class Keeper {
     if (anchorKind === "folder" && anchorId != null) {
       const pos = this.state.pinnedItems.findIndex(node => node.type === "folder" && node.folderId === anchorId);
       if (pos >= 0) insertIndex = pos + Number(after);
+    } else if (anchorKind === "pinned" && anchorId != null) {
+      const pos = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.id === anchorId);
+      if (pos >= 0) insertIndex = pos + Number(after);
     } else if (anchorKind === "tab" && anchorId != null) {
       const pos = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.tabId === anchorId);
       if (pos >= 0) insertIndex = pos + Number(after);
@@ -512,11 +1103,54 @@ export class Keeper {
     await this.save();
   }
 
-  async place({ tabId, pinned, folderId = null, anchorId = null, anchorKind = "tab", after = false, windowId }) {
+  async place({ tabId = null, pinnedId = null, pinned, folderId = null, anchorId = null, anchorKind = "tab", after = false, windowId }) {
     if (typeof pinned !== "boolean") throw new Error("未识别的分区。");
     if (pinned && folderId) {
-      return this.moveToFolder({ tabId, folderId, anchorTabId: anchorKind === "tab" ? anchorId : null, after });
+      return this.moveToFolder({
+        tabId,
+        pinnedId,
+        folderId,
+        anchorTabId: anchorKind === "tab" ? anchorId : null,
+        anchorPinnedId: anchorKind === "pinned" ? anchorId : null,
+        after
+      });
     }
+
+    // Handle sleeping pinned item drag (tabId == null, pinnedId != null)
+    if (tabId == null && pinnedId != null) {
+      const found = this.findPinnedEntry({ pinnedId });
+      if (!found) throw new Error("固定标签不存在。");
+      if (!pinned) {
+        // Dragging a sleeping pinned item to Today -> open as normal tab and remove from Pinned
+        const url = found.entry.pinnedUrl || found.entry.url;
+        this.removeTabFromPinnedLayout(null, pinnedId);
+        if (url) {
+          const created = await this.api.tabs.create({ url, pinned: false, active: false });
+          this.signal(created.id);
+          this.remember(created, true);
+        }
+        await this.save();
+        return;
+      }
+      if (anchorKind === "pinned" && anchorId === pinnedId) return;
+      const entryCopy = structuredClone(found.entry);
+      this.removeTabFromPinnedLayout(null, pinnedId);
+      let insertIndex = this.state.pinnedItems.length;
+      if (anchorKind === "folder" && anchorId != null) {
+        const pos = this.state.pinnedItems.findIndex(node => node.type === "folder" && node.folderId === anchorId);
+        if (pos >= 0) insertIndex = pos + Number(after);
+      } else if (anchorKind === "pinned" && anchorId != null) {
+        const pos = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.id === anchorId);
+        if (pos >= 0) insertIndex = pos + Number(after);
+      } else if (anchorKind === "tab" && anchorId != null) {
+        const pos = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.tabId === anchorId);
+        if (pos >= 0) insertIndex = pos + Number(after);
+      }
+      this.state.pinnedItems.splice(insertIndex, 0, { type: "tab", ...entryCopy });
+      await this.save();
+      return;
+    }
+
     if (anchorKind === "tab" && anchorId === tabId) return;
 
     let tab = await this.api.tabs.get(tabId);
@@ -536,6 +1170,10 @@ export class Keeper {
     const destination = await this.api.tabs.query({ windowId });
     if (!destination.length || destination.some(item => item.incognito)) throw new Error("目标窗口不可用。");
 
+    const existingPinned = this.findPinnedEntry({ tabId });
+    const preservedUrl = existingPinned?.entry?.pinnedUrl || tab.url || "";
+    const preservedId = existingPinned?.entry?.id || null;
+
     if (tab.pinned !== pinned) {
       tab = await this.api.tabs.update(tabId, { pinned });
       this.signal(tabId);
@@ -546,18 +1184,23 @@ export class Keeper {
     if (pinned) {
       const tabs = (await this.api.tabs.query({})).filter(item => !item.incognito);
       this.reconcilePinned(tabs, false);
+      this.removeFavoriteByTabId(tabId);
       this.removeTabFromPinnedLayout(tabId);
       let insertIndex = this.state.pinnedItems.length;
       if (anchorKind === "folder" && anchorId != null) {
         const pos = this.state.pinnedItems.findIndex(node => node.type === "folder" && node.folderId === anchorId);
         if (pos < 0) throw new Error("目标文件夹已变化，请重试。");
         insertIndex = pos + Number(after);
+      } else if (anchorKind === "pinned" && anchorId != null) {
+        const pos = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.id === anchorId);
+        if (pos < 0) throw new Error("目标标签已移动，请重试。");
+        insertIndex = pos + Number(after);
       } else if (anchorKind === "tab" && anchorId != null) {
         const pos = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.tabId === anchorId);
         if (pos < 0) throw new Error("目标标签已移动，请重试。");
         insertIndex = pos + Number(after);
       }
-      this.state.pinnedItems.splice(insertIndex, 0, { type: "tab", tabId: tab.id, url: tab.url || "" });
+      this.state.pinnedItems.splice(insertIndex, 0, { type: "tab", ...this.makePinnedEntry(tab, preservedUrl, preservedId) });
       if (tab.windowId !== windowId) {
         await this.api.tabs.move(tabId, { windowId, index: 0 });
       }
@@ -566,6 +1209,7 @@ export class Keeper {
       return;
     }
 
+    this.removeFavoriteByTabId(tabId);
     this.removeTabFromPinnedLayout(tabId);
     const siblings = (await this.api.tabs.query({ windowId })).filter(item => item.id !== tabId);
     let index;
@@ -613,18 +1257,26 @@ export class Keeper {
   }
 
   exportData() {
+    const serializeItem = item => ({
+      id: item.id,
+      pinnedUrl: item.pinnedUrl || item.url,
+      url: item.pinnedUrl || item.url,
+      title: item.title || "",
+      favIconUrl: item.favIconUrl || ""
+    });
     return {
       schema: BACKUP_SCHEMA,
       schemaVersion: SCHEMA_VERSION,
-      appVersion: "1.4.0",
+      appVersion: APP_VERSION,
       exportedAt: new Date(this.now()).toISOString(),
       settings: structuredClone(this.state.settings),
       aliases: structuredClone(this.state.aliases),
+      favorites: (this.state.favorites || []).map(serializeItem),
       folders: structuredClone(this.state.folders),
       pinnedItems: this.state.pinnedItems.map(node => (
         node.type === "folder"
-          ? { type: "folder", folderId: node.folderId, items: node.items.map(({ url }) => ({ url })) }
-          : { type: "tab", url: node.url }
+          ? { type: "folder", folderId: node.folderId, items: node.items.map(serializeItem) }
+          : { type: "tab", ...serializeItem(node) }
       )),
       archives: structuredClone(this.state.archives)
     };
@@ -636,11 +1288,19 @@ export class Keeper {
 
     if (mode === "replace") {
       this.state.aliases = { ...validated.aliases };
+      this.state.favorites = structuredClone(validated.favorites);
       this.state.folders = structuredClone(validated.folders);
       this.state.pinnedItems = structuredClone(validated.pinnedItems);
       this.state.archives = structuredClone(validated.archives);
     } else {
       Object.assign(this.state.aliases, validated.aliases);
+      const existingFavUrls = new Set((this.state.favorites || []).map(f => f.pinnedUrl));
+      for (const fav of validated.favorites || []) {
+        if (!existingFavUrls.has(fav.pinnedUrl)) {
+          this.state.favorites.push(structuredClone(fav));
+          existingFavUrls.add(fav.pinnedUrl);
+        }
+      }
       const existingFolderIds = new Set(this.state.folders.map(item => item.id));
       for (const folder of validated.folders) {
         if (!existingFolderIds.has(folder.id)) {
@@ -651,12 +1311,12 @@ export class Keeper {
       const importedFolderUrls = new Set();
       for (const node of validated.pinnedItems) {
         if (node.type === "folder") {
-          for (const item of node.items || []) importedFolderUrls.add(item.url);
+          for (const item of node.items || []) importedFolderUrls.add(item.pinnedUrl || item.url);
         }
       }
       if (importedFolderUrls.size) {
         this.state.pinnedItems = this.state.pinnedItems.filter(
-          node => !(node.type === "tab" && importedFolderUrls.has(node.url))
+          node => !(node.type === "tab" && (importedFolderUrls.has(node.url) || importedFolderUrls.has(node.pinnedUrl)))
         );
       }
       const existingNodeFolderIds = new Set(
@@ -689,6 +1349,7 @@ export class Keeper {
     await this.log(`import:${mode}`);
     return {
       aliases: Object.keys(validated.aliases).length,
+      favorites: (validated.favorites || []).length,
       folders: validated.folders.length,
       archives: validated.archives.length
     };
@@ -696,23 +1357,134 @@ export class Keeper {
 
   async sweep() {
     if (!this.state.settings.enabled) return { closed: 0, failed: 0 };
-    return this.archiveMatching(
+    const { closed, failed } = await this.archiveMatching(
       (tab) => eligible(tab, this.state.live[tab.id], this.state.settings, this.now(), this.signals.get(tab.id)),
       20
     );
+    return { closed, failed };
   }
 
   async clear(entries) {
     if (!Array.isArray(entries)) throw new Error("请选择要归档的标签。");
     const targets = new Map(entries.map(entry => [entry.id, entry.url]));
-    return this.archiveMatching(tab => targets.get(tab.id) === tab.url && !protectedReason(tab), targets.size);
+    const { closed, failed, closedItems } = await this.archiveMatching(
+      tab => targets.get(tab.id) === tab.url && !protectedReason(tab),
+      targets.size
+    );
+    if (closedItems.length) {
+      this.lastClear = {
+        id: this.uuid(),
+        windowId: closedItems[0].windowId,
+        createdAt: this.now(),
+        expiresAt: this.now() + UNDO_CLEAR_WINDOW_MS,
+        items: closedItems
+      };
+    }
+    return { closed, failed };
+  }
+
+  async clearToday({ windowId = null, entries = null, query = "" } = {}) {
+    let targetWindowId = windowId;
+    if (targetWindowId == null) {
+      const activeTabs = await this.api.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+      if (activeTabs.length && !activeTabs[0].incognito) {
+        targetWindowId = activeTabs[0].windowId;
+      } else {
+        const all = (await this.api.tabs.query({})).filter(t => !t.incognito);
+        targetWindowId = all[0]?.windowId ?? null;
+      }
+    }
+    const favoriteTabIds = new Set((this.state.favorites || []).map(f => f.tabId).filter(id => id != null));
+    const q = typeof query === "string" ? query.trim().toLowerCase() : "";
+    const entryMap = Array.isArray(entries) ? new Map(entries.map(e => [e.id, e.url])) : null;
+
+    const matcher = tab => {
+      if (tab.incognito) return false;
+      if (targetWindowId != null && tab.windowId !== targetWindowId) return false;
+      if (tab.pinned || favoriteTabIds.has(tab.id)) return false;
+      if (protectedReason(tab)) return false;
+      if (entryMap && entryMap.get(tab.id) !== tab.url) return false;
+      if (q) {
+        const alias = this.state.aliases[tab.url] || "";
+        const hay = `${alias} ${tab.title || ""} ${tab.url || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    };
+
+    const { closed, failed, closedItems } = await this.archiveMatching(matcher, 500);
+    if (closedItems.length) {
+      this.lastClear = {
+        id: this.uuid(),
+        windowId: targetWindowId ?? closedItems[0].windowId,
+        createdAt: this.now(),
+        expiresAt: this.now() + UNDO_CLEAR_WINDOW_MS,
+        items: closedItems
+      };
+    } else {
+      this.lastClear = null;
+    }
+    return {
+      closed,
+      failed,
+      batchId: this.lastClear?.id || null,
+      expiresAt: this.lastClear?.expiresAt || 0,
+      count: closedItems.length
+    };
+  }
+
+  async undoClear(batchId = null) {
+    if (!this.lastClear || !this.lastClear.items.length) {
+      throw new Error("没有可撤销的清理记录。");
+    }
+    if (batchId && this.lastClear.id !== batchId) {
+      throw new Error("该次清理已过期，请从底栏归档恢复。");
+    }
+    // Allow 1000ms grace buffer for UI countdown / IPC latency
+    if (this.now() > this.lastClear.expiresAt + 1000) {
+      this.lastClear = null;
+      throw new Error("5 秒撤销窗口已过，请从底栏「归档」恢复。");
+    }
+
+    const batch = this.lastClear;
+    this.lastClear = null;
+    const ordered = [...batch.items].sort((a, b) => a.index - b.index);
+    const archiveIds = new Set(ordered.map(item => item.archiveId));
+    this.state.archives = this.state.archives.filter(a => !archiveIds.has(a.id));
+
+    const restoredTabIds = [];
+    for (const item of ordered) {
+      let targetWindowId = item.windowId;
+      let existingInWin = [];
+      try {
+        existingInWin = await this.api.tabs.query({ windowId: targetWindowId });
+      } catch {}
+      const createOpts = {
+        url: item.url,
+        active: false
+      };
+      if (existingInWin.length) {
+        createOpts.windowId = targetWindowId;
+        createOpts.index = Math.max(0, Math.min(item.index, existingInWin.length));
+      }
+      const created = await this.api.tabs.create(createOpts);
+      if (item.alias) this.state.aliases[item.url] = item.alias;
+      this.signal(created.id);
+      this.remember(created, true);
+      restoredTabIds.push(created.id);
+    }
+
+    await this.save();
+    await this.log(`clear-undone:restored=${restoredTabIds.length}`);
+    return { restored: restoredTabIds.length, tabIds: restoredTabIds };
   }
 
   async archiveMatching(matches, limit) {
-    const tabs = await this.api.tabs.query({});
+    const tabs = (await this.api.tabs.query({})).sort((a, b) => a.windowId - b.windowId || a.index - b.index);
     let closed = 0;
     let failed = 0;
     let processed = 0;
+    const closedItems = [];
     for (const candidate of tabs) {
       if (!matches(candidate)) continue;
       if (++processed > limit) break;
@@ -758,10 +1530,19 @@ export class Keeper {
       archive.status = "closed";
       delete this.state.live[tab.id];
       closed++;
+      closedItems.push({
+        archiveId: archive.id,
+        url: candidate.url,
+        title: candidate.title || candidate.url,
+        alias: archive.alias,
+        windowId: candidate.windowId,
+        index: candidate.index,
+        favIconUrl: candidate.favIconUrl || ""
+      });
       await this.save();
     }
     if (closed || failed) await this.log(`sweep:closed=${closed},failed=${failed}`);
-    return { closed, failed };
+    return { closed, failed, closedItems };
   }
 
   async restore(archiveId) {
@@ -809,20 +1590,36 @@ export class Keeper {
     await this.save();
   }
 
-  async handle(message) {
+  async handle(message, sender = null) {
     switch (message.type) {
       case "model": return this.model();
       case "pin": return this.togglePin(message.tabId);
+      case "sleepPinned": return this.sleepPinned(message);
+      case "wakePinned": return this.wakePinned(message);
+      case "resetPinnedUrl": return this.resetPinnedUrl(message);
+      case "unpinPinned": return this.unpinPinned(message);
+      case "addFavorite": return this.addFavorite(message);
+      case "removeFavorite": return this.removeFavorite(message);
+      case "moveFavoriteToPinned": return this.moveFavoriteToPinned(message);
+      case "activateFavorite": return this.activateFavorite(message);
+      case "sleepFavorite": return this.sleepFavorite(message);
+      case "resetFavoriteUrl": return this.resetFavoriteUrl(message);
+      case "reorderFavorite": return this.reorderFavorite(message);
       case "place": return this.place(message);
       case "createFolder": return this.createFolder(message);
       case "renameFolder": return this.renameFolder(message.folderId, message.name);
       case "toggleFolder": return this.toggleFolder(message.folderId, message.collapsed);
       case "dissolveFolder": return this.dissolveFolder(message.folderId);
       case "moveToFolder": return this.moveToFolder(message);
-      case "removeFromFolder": return this.removeFromFolder(message.tabId);
+      case "removeFromFolder": return this.removeFromFolder(message.tabId, message.pinnedId);
       case "reorderFolder": return this.reorderFolder(message);
       case "clear": return this.clear(message.entries);
-      case "rename": return this.rename(message.tabId, message.title);
+      case "clearToday": {
+        const winId = message.windowId ?? sender?.tab?.windowId ?? null;
+        return this.clearToday({ windowId: winId, entries: message.entries, query: message.query });
+      }
+      case "undoClear": return this.undoClear(message.batchId);
+      case "rename": return this.rename(message.tabId, message.title, { pinnedId: message.pinnedId });
       case "settings": return this.settings(message);
       case "export": return this.exportData();
       case "import": return this.importData(message.payload, { mode: message.mode || "merge" });

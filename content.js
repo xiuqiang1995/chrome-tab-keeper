@@ -4,6 +4,7 @@
 
   const HOVER_PEEK_DELAY = 120;
   const LEAVE_CLOSE_DELAY = 220;
+  const EDGE_HIT_WIDTH = 14;
   const { createIcon } = globalThis.TabKeeperIcons;
   const { PANEL_CSS, DRAWER_HOST_CSS } = globalThis.TabKeeperStyles;
   const TabKeeperView = globalThis.TabKeeperView;
@@ -88,16 +89,22 @@
     host.dataset.mode = "edge";
     host.dataset.open = "false";
     host.dataset.pinned = "false";
+    host.dataset.palette = "false";
+    host.dataset.peeking = "false";
     const shadow = host.attachShadow({ mode: "closed" });
 
     const style = document.createElement("style");
     style.textContent = `${PANEL_CSS}\n${DRAWER_HOST_CSS}`;
     shadow.append(style);
 
-    // 4px invisible left-edge trigger strip
+    // 14px invisible hover zone + 4px visual indicator pill (zero click blocking on host page!)
     const edgeTrigger = document.createElement("div");
     edgeTrigger.className = "tk-edge-trigger";
     edgeTrigger.setAttribute("aria-label", "呼出独页标签抽屉");
+    const edgePill = document.createElement("div");
+    edgePill.className = "tk-edge-pill";
+    edgePill.title = "悬停或点击呼出独页抽屉（⌥S / Alt+S）";
+    edgeTrigger.append(edgePill);
 
     // 48px icon rail
     const rail = document.createElement("aside");
@@ -113,8 +120,8 @@
 
     const railSearchBtn = document.createElement("button");
     railSearchBtn.className = "tk-rail-btn";
-    railSearchBtn.title = "搜索标签（/）";
-    railSearchBtn.setAttribute("aria-label", "搜索标签");
+    railSearchBtn.title = "快捷命令条（⌘K / Ctrl+K）";
+    railSearchBtn.setAttribute("aria-label", "快捷命令条");
     railSearchBtn.append(createIcon("search"));
 
     const railNewTabBtn = document.createElement("button");
@@ -158,10 +165,11 @@
       railSettingsBtn
     );
 
-    // Overlay drawer container (Zero page reflow)
+    // Overlay drawer container (Zero page reflow, GPU transform/opacity)
     const overlay = document.createElement("div");
     overlay.className = "tk-drawer-overlay";
     overlay.dataset.open = "false";
+    overlay.dataset.floating = "true";
 
     shadow.append(edgeTrigger, rail, overlay);
 
@@ -171,14 +179,17 @@
     let hoverPeek = true;
     let peekTimer = null;
     let leaveTimer = null;
+    let pointerInEdgeZone = false;
     let currentModel = null;
 
     function syncVisualState() {
       const open = drawerPinned || drawerOpen;
       overlay.dataset.open = String(open);
+      overlay.dataset.floating = String(!drawerPinned);
       host.dataset.open = String(open);
       host.dataset.mode = drawerMode;
       host.dataset.pinned = String(drawerPinned);
+      host.dataset.palette = String(Boolean(view?.paletteOpen));
 
       if (drawerMode === "rail") {
         edgeTrigger.hidden = true;
@@ -190,18 +201,37 @@
       }
     }
 
-    function openDrawer() {
+    function cancelPeekArm() {
       clearTimeout(peekTimer);
-      clearTimeout(leaveTimer);
+      peekTimer = null;
       edgeTrigger.dataset.peeking = "false";
+      host.dataset.peeking = "false";
+    }
+
+    function armPeekOpen() {
+      if (!hoverPeek || drawerPinned || drawerOpen || view.paletteOpen) return;
+      clearTimeout(leaveTimer);
+      if (peekTimer) return;
+      edgeTrigger.dataset.peeking = "true";
+      host.dataset.peeking = "true";
+      peekTimer = setTimeout(() => {
+        peekTimer = null;
+        edgeTrigger.dataset.peeking = "false";
+        host.dataset.peeking = "false";
+        openDrawer();
+      }, HOVER_PEEK_DELAY);
+    }
+
+    function openDrawer() {
+      cancelPeekArm();
+      clearTimeout(leaveTimer);
       drawerOpen = true;
       syncVisualState();
     }
 
     function closeDrawer(forceUnpin = false) {
-      clearTimeout(peekTimer);
+      cancelPeekArm();
       clearTimeout(leaveTimer);
-      edgeTrigger.dataset.peeking = "false";
       if (forceUnpin && drawerPinned) {
         drawerPinned = false;
         transport.send("settings", { drawerPinned: false }).catch(() => {});
@@ -221,20 +251,20 @@
 
     function renderRail(model) {
       if (!model) return;
-      const tabsById = new Map(model.tabs.map(t => [t.id, t]));
       const frag = document.createDocumentFragment();
 
-      const makeFaviconButton = (tab) => {
+      const makeIconButton = ({ title, favIconUrl, active = false, sleeping = false, onClick }) => {
         const btn = document.createElement("button");
         btn.className = "tk-rail-btn";
-        if (tab.active) btn.classList.add("active");
-        btn.title = `${tab.alias || tab.title || tab.url}`;
-        btn.setAttribute("aria-label", btn.title);
-        if (/^(https?:\/\/|data:image\/)/i.test(tab.favIconUrl || "")) {
+        if (active) btn.classList.add("active");
+        if (sleeping) btn.classList.add("sleeping");
+        btn.title = title;
+        btn.setAttribute("aria-label", title);
+        if (/^(https?:\/\/|data:image\/)/i.test(favIconUrl || "")) {
           const img = document.createElement("img");
           img.alt = "";
           img.referrerPolicy = "no-referrer";
-          img.src = tab.favIconUrl;
+          img.src = favIconUrl;
           img.addEventListener("error", () => {
             img.remove();
             btn.append(createIcon("page"));
@@ -243,25 +273,41 @@
         } else {
           btn.append(createIcon("page"));
         }
-        btn.addEventListener("click", () => {
-          transport.send("focus", { tabId: tab.id }).catch(() => {});
-        });
+        btn.addEventListener("click", onClick);
         return btn;
       };
+
+      // Favorites at very top of 48px icon rail
+      const favorites = model.favorites || [];
+      if (favorites.length) {
+        for (const fav of favorites) {
+          frag.append(makeIconButton({
+            title: `${fav.alias || fav.title || fav.pinnedUrl}${fav.loaded ? "" : "（休眠）"}`,
+            favIconUrl: fav.favIconUrl,
+            active: fav.active,
+            sleeping: !fav.loaded,
+            onClick: () => transport.send("activateFavorite", { favoriteId: fav.id }).catch(() => {})
+          }));
+        }
+        const favSep = document.createElement("div");
+        favSep.className = "tk-rail-sep";
+        frag.append(favSep);
+      }
 
       let hasPinned = false;
       for (const node of model.pinnedLayout || []) {
         if (node.type === "folder") {
           hasPinned = true;
+          const totalCount = (node.items || []).length;
           const btn = document.createElement("button");
           btn.className = "tk-rail-btn folder";
-          btn.title = `${node.folder.name}（${node.tabIds.length} 个标签）`;
+          btn.title = `${node.folder.name}（${totalCount} 个标签）`;
           btn.setAttribute("aria-label", btn.title);
           btn.append(createIcon("folder"));
-          if (node.tabIds.length) {
+          if (totalCount) {
             const badge = document.createElement("span");
             badge.className = "tk-rail-badge";
-            badge.textContent = String(node.tabIds.length);
+            badge.textContent = String(totalCount);
             btn.append(badge);
           }
           btn.addEventListener("click", () => {
@@ -272,23 +318,34 @@
           });
           frag.append(btn);
         } else if (node.type === "tab") {
-          const tab = tabsById.get(node.tabId);
-          if (tab) {
-            hasPinned = true;
-            frag.append(makeFaviconButton(tab));
-          }
+          hasPinned = true;
+          frag.append(makeIconButton({
+            title: `${node.alias || node.title || node.pinnedUrl}${node.sleeping ? "（休眠）" : ""}`,
+            favIconUrl: node.favIconUrl,
+            active: node.active && !node.sleeping,
+            sleeping: node.sleeping,
+            onClick: () => {
+              if (node.sleeping) transport.send("wakePinned", { pinnedId: node.pinnedId }).catch(() => {});
+              else if (node.tabId != null) transport.send("focus", { tabId: node.tabId }).catch(() => {});
+            }
+          }));
         }
       }
 
-      const todayTabs = model.tabs.filter(t => !t.pinned);
+      const todayTabs = model.tabs.filter(t => !t.pinned && !t.favoriteId);
       if (hasPinned && todayTabs.length) {
         const sep = document.createElement("div");
         sep.className = "tk-rail-sep";
         frag.append(sep);
       }
 
-      for (const tab of todayTabs.slice(0, 16)) {
-        frag.append(makeFaviconButton(tab));
+      for (const tab of todayTabs.slice(0, 14)) {
+        frag.append(makeIconButton({
+          title: tab.alias || tab.title || tab.url,
+          favIconUrl: tab.favIconUrl,
+          active: tab.active,
+          onClick: () => transport.send("focus", { tabId: tab.id }).catch(() => {})
+        }));
       }
 
       railList.replaceChildren(frag);
@@ -309,7 +366,9 @@
       container: overlay,
       surface: "drawer",
       transport,
+      paletteContainer: shadow,
       onRequestCollapse: () => closeDrawer(true),
+      onRequestExpand: () => openDrawer(),
       onStateChange: data => {
         currentModel = data;
         const settings = data.settings || {};
@@ -323,25 +382,63 @@
       }
     });
 
-    // 120ms anti-accidental-trigger Hover Peek on 4px edge strip
-    edgeTrigger.addEventListener("pointerenter", () => {
-      if (!hoverPeek || drawerMode !== "edge" || drawerPinned || drawerOpen) return;
-      clearTimeout(leaveTimer);
-      clearTimeout(peekTimer);
-      edgeTrigger.dataset.peeking = "true";
-      peekTimer = setTimeout(() => {
-        edgeTrigger.dataset.peeking = "false";
-        openDrawer();
-      }, HOVER_PEEK_DELAY);
-    });
+    // Keep host.dataset.palette in sync when Command Palette opens/closes
+    const origOpenPalette = view.openPalette.bind(view);
+    view.openPalette = (...args) => {
+      origOpenPalette(...args);
+      host.dataset.palette = "true";
+    };
+    const origClosePalette = view.closePalette.bind(view);
+    view.closePalette = (...args) => {
+      origClosePalette(...args);
+      host.dataset.palette = "false";
+    };
 
-    edgeTrigger.addEventListener("pointerleave", () => {
-      clearTimeout(peekTimer);
-      edgeTrigger.dataset.peeking = "false";
-    });
+    // 14px invisible left-edge hit zone via passive pointermove (never blocks host page clicks!)
+    window.addEventListener("pointermove", event => {
+      if (drawerMode !== "edge" || !hoverPeek || drawerPinned || drawerOpen || view.paletteOpen) {
+        if (pointerInEdgeZone) {
+          pointerInEdgeZone = false;
+          cancelPeekArm();
+        }
+        return;
+      }
+      const inZone = event.clientX >= 0 && event.clientX <= EDGE_HIT_WIDTH;
+      if (inZone && !pointerInEdgeZone) {
+        pointerInEdgeZone = true;
+        armPeekOpen();
+      } else if (!inZone && pointerInEdgeZone) {
+        pointerInEdgeZone = false;
+        cancelPeekArm();
+      }
+    }, { passive: true });
 
-    edgeTrigger.addEventListener("click", () => {
+    document.documentElement.addEventListener("pointerleave", event => {
+      if (event.clientX > EDGE_HIT_WIDTH) {
+        pointerInEdgeZone = false;
+        cancelPeekArm();
+      }
+    }, { passive: true });
+
+    // Direct hover/click on the 4px visual pill
+    edgePill.addEventListener("pointerenter", () => {
+      if (drawerMode !== "edge") return;
+      pointerInEdgeZone = true;
+      armPeekOpen();
+    });
+    edgePill.addEventListener("click", event => {
+      event.stopPropagation();
       openDrawer();
+    });
+
+    // 48px rail hover peek
+    rail.addEventListener("pointerenter", () => {
+      if (drawerMode === "rail" && hoverPeek && !drawerPinned && !drawerOpen) {
+        armPeekOpen();
+      }
+    });
+    rail.addEventListener("pointerleave", () => {
+      cancelPeekArm();
     });
 
     // Auto-retract when pointer leaves unpinned overlay
@@ -362,7 +459,7 @@
 
     // Clicking outside the unpinned drawer closes it immediately
     document.addEventListener("pointerdown", event => {
-      if (!drawerOpen || drawerPinned) return;
+      if (!drawerOpen || drawerPinned || view.paletteOpen) return;
       const path = event.composedPath();
       if (!path.includes(host)) {
         closeDrawer(false);
@@ -371,10 +468,7 @@
 
     // Rail buttons
     railExpandBtn.addEventListener("click", () => openDrawer());
-    railSearchBtn.addEventListener("click", () => {
-      openDrawer();
-      setTimeout(() => view.focusSearch(), 60);
-    });
+    railSearchBtn.addEventListener("click", () => view.openPalette());
     railNewTabBtn.addEventListener("click", () => transport.send("newTab").catch(() => {}));
     railArchiveBtn.addEventListener("click", () => {
       openDrawer();
@@ -388,8 +482,25 @@
       view.openSettings();
     });
 
-    // Local Alt+S / Option+S shortcut (code === "KeyS" handles macOS Option+S producing "ß")
+    // Global in-page shortcuts:
+    // 1. Alt+S / Option+S toggles left drawer
+    // 2. Cmd+K / Ctrl+K opens centered Command Palette
     window.addEventListener("keydown", event => {
+      const insideDrawer = event.composedPath().includes(host);
+
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        (event.code === "KeyK" || event.key.toLowerCase() === "k")
+      ) {
+        if (!insideDrawer && isEditableElement(event.target)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        view.togglePalette();
+        return;
+      }
+
       if (
         event.altKey &&
         !event.ctrlKey &&
@@ -397,7 +508,6 @@
         !event.shiftKey &&
         (event.code === "KeyS" || event.key.toLowerCase() === "s")
       ) {
-        const insideDrawer = event.composedPath().includes(host);
         if (!insideDrawer && isEditableElement(event.target)) return;
         event.preventDefault();
         event.stopPropagation();

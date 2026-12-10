@@ -17,6 +17,16 @@
     }
   }
 
+  function shortUrl(url) {
+    try {
+      const u = new URL(url);
+      const path = u.pathname === "/" ? "" : u.pathname;
+      return `${u.hostname}${path}${u.search}`.slice(0, 64);
+    } catch {
+      return url || "";
+    }
+  }
+
   function menuPos(x, y, width, height, viewportWidth, viewportHeight) {
     return {
       left: Math.max(6, Math.min(x, viewportWidth - width - 6)),
@@ -29,6 +39,32 @@
     if (key === "Enter") return "save";
     if (key === "Escape") return "cancel";
     return "";
+  }
+
+  function fuzzyScore(query, text) {
+    if (!query) return 1;
+    if (!text) return 0;
+    const q = query.toLowerCase();
+    const t = text.toLowerCase();
+    if (t === q) return 1000;
+    if (t.startsWith(q)) return 600 - (t.length - q.length) * 0.1;
+    const idx = t.indexOf(q);
+    if (idx >= 0) return 400 - idx * 2 - (t.length - q.length) * 0.1;
+
+    let qi = 0;
+    let score = 0;
+    let streak = 0;
+    for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+      if (t[ti] === q[qi]) {
+        qi++;
+        streak++;
+        const boundary = ti === 0 || /[\s\-_/.:#]/.test(t[ti - 1]);
+        score += 10 + streak * 4 + (boundary ? 8 : 0);
+      } else {
+        streak = 0;
+      }
+    }
+    return qi === q.length ? Math.max(1, score - (t.length - q.length) * 0.05) : 0;
   }
 
   async function copyText(text) {
@@ -46,12 +82,32 @@
     area.remove();
   }
 
+  function createFaviconEl(url, favIconUrl, iconClass = "favicon") {
+    const wrap = el("span", iconClass);
+    wrap.setAttribute("aria-hidden", "true");
+    const fallbackSvg = createIcon("page");
+    wrap.append(fallbackSvg);
+    if (/^(https?:\/\/|data:image\/)/i.test(favIconUrl || "")) {
+      const img = el("img");
+      img.alt = "";
+      img.referrerPolicy = "no-referrer";
+      img.loading = "lazy";
+      img.addEventListener("load", () => { fallbackSvg.style.visibility = "hidden"; }, { once: true });
+      img.addEventListener("error", () => img.remove(), { once: true });
+      img.src = favIconUrl;
+      wrap.append(img);
+    }
+    return wrap;
+  }
+
   class TabKeeperView {
-    constructor({ container, surface = "sidepanel", transport, onRequestCollapse, onStateChange }) {
+    constructor({ container, surface = "sidepanel", transport, paletteContainer = null, onRequestCollapse, onRequestExpand, onStateChange }) {
       this.container = container;
       this.surface = surface;
       this.transport = transport;
+      this.paletteContainer = paletteContainer;
       this.onRequestCollapse = onRequestCollapse;
+      this.onRequestExpand = onRequestExpand;
       this.onStateChange = onStateChange;
 
       this.model = null;
@@ -59,16 +115,27 @@
       this.selectedId = null;
       this.menuTarget = null;
       this.editing = null;
-      this.dragging = null; // { kind: "tab"|"folder", id: string|number, el: HTMLElement }
+      this.dragging = null; // { kind: "tab"|"pinned"|"folder"|"favorite", id, el }
       this.dropMark = null;
       this.collapsedWindows = new Set();
       this.entries = new Map();
+      this.pinnedById = new Map();
+      this.favoritesById = new Map();
       this.foldersById = new Map();
       this.busy = false;
       this.dirty = false;
       this.toastTimer = null;
       this.clickTimer = null;
       this.pendingRenameFolderId = null;
+
+      // Undo clear toast state
+      this.undoState = null; // { id, count, expiresAt, durationMs }
+      this.undoTicker = null;
+
+      // Command Palette state
+      this.paletteOpen = false;
+      this.paletteItems = [];
+      this.paletteIndex = 0;
 
       this.buildDOM();
       this.bindEvents();
@@ -87,6 +154,7 @@
         this.editing ||
         this.dragging ||
         this.menuTarget ||
+        this.paletteOpen ||
         !this.settingsBackdrop.hidden ||
         !this.consentBackdrop.hidden ||
         this.activeElement === this.searchInput
@@ -104,6 +172,7 @@
 
     openSettings() {
       this.closeMenu();
+      this.closePalette();
       this.settingsBackdrop.hidden = false;
       this.updateControls();
       this.settingsCloseBtn.focus({ preventScroll: true });
@@ -134,8 +203,14 @@
       this.searchInput.setAttribute("aria-label", "搜索标签、文件夹或归档");
       this.searchInput.autocomplete = "off";
       this.searchInput.spellcheck = false;
-      const searchKbd = el("kbd", "", "/");
-      searchLabel.append(this.searchInput, searchKbd);
+
+      this.cmdTriggerBtn = el("button", "search-cmd-trigger", mac ? "⌘K" : "Ctrl+K");
+      this.cmdTriggerBtn.type = "button";
+      this.cmdTriggerBtn.dataset.openPalette = "true";
+      this.cmdTriggerBtn.title = `快捷命令条 (${mac ? "⌘K" : "Ctrl+K"})`;
+      this.cmdTriggerBtn.setAttribute("aria-label", "打开快捷命令条");
+
+      searchLabel.append(this.searchInput, this.cmdTriggerBtn);
 
       this.newTabBtn = el("button", "icon-button");
       this.newTabBtn.title = "新建标签";
@@ -164,7 +239,13 @@
       this.fallbackBanner.hidden = true;
       this.fallbackBanner.append(createIcon("shield"), el("span", "", "受保护页面 · 已自动切换原生侧栏并共享状态"));
 
-      // Main content
+      // Sticky Favorites 4-col Icon Grid (outside .tk-content so it NEVER scrolls!)
+      this.favsGrid = el("section", "tk-favs");
+      this.favsGrid.setAttribute("aria-label", "Favorites 常用宫格");
+      this.favsGrid.dataset.zone = "favorites";
+      this.favsGrid.hidden = true;
+
+      // Main scrollable content
       this.content = el("main", "tk-content");
       this.content.setAttribute("aria-label", "标签列表");
 
@@ -192,9 +273,22 @@
 
       footer.append(this.archiveBtn, spacer, this.cleanupBtn, this.settingsBtn);
 
-      // Toast
+      // Standard Notification Toast
       this.toast = el("div", "tk-toast");
       this.toast.setAttribute("role", "status");
+
+      // 5-Second Undo Clear Toast
+      this.undoToast = el("div", "tk-undo-toast");
+      this.undoToast.setAttribute("role", "status");
+      this.undoToast.setAttribute("aria-live", "polite");
+      this.undoToastMsg = el("span", "tk-undo-msg");
+      this.undoToastBtn = el("button", "tk-undo-btn");
+      this.undoToastBtn.type = "button";
+      this.undoToastBtn.dataset.undoClear = "true";
+      this.undoToastBtnLabel = el("span", "", "撤销 (5s)");
+      this.undoToastBtn.append(createIcon("undo"), this.undoToastBtnLabel);
+      this.undoToastBar = el("div", "tk-undo-bar");
+      this.undoToast.append(this.undoToastMsg, this.undoToastBtn, this.undoToastBar);
 
       // Context menu
       this.menu = el("div", "tk-menu");
@@ -212,7 +306,7 @@
 
       const heading = el("div", "sheet-heading");
       const titleH1 = el("h1", "", "设置");
-      this.versionEl = el("small", "", "v1.4.0");
+      this.versionEl = el("small", "", "v1.4.1");
       this.settingsCloseBtn = el("button", "icon-button");
       this.settingsCloseBtn.setAttribute("aria-label", "关闭设置");
       this.settingsCloseBtn.append(createIcon("close"));
@@ -232,7 +326,7 @@
       modeSeg.append(this.modeEdgeBtn, this.modeRailBtn);
 
       const hoverLine = el("div", "toggle-line");
-      hoverLine.append(el("span", "", "左缘 120ms 防误触 Hover Peek"));
+      hoverLine.append(el("span", "", "左缘 14px 热区 120ms 防误触 Peek"));
       this.hoverPeekBtn = el("button", "toggle-pill", "已开启");
       this.hoverPeekBtn.setAttribute("aria-pressed", "true");
       hoverLine.append(this.hoverPeekBtn);
@@ -282,7 +376,7 @@
       const sBackup = el("section", "setting");
       const hBackup = el("h2");
       hBackup.append(createIcon("database"), "本地备份与恢复");
-      const backupDesc = el("p", "", "导出或导入固定文件夹、别名、归档与设置（兼容 1.2 / 1.3 / 1.4）。");
+      const backupDesc = el("p", "", "导出或导入 Favorites、固定文件夹、休眠固定页、别名、归档与设置（兼容 1.2 / 1.3 / 1.4）。");
       const rowBackup = el("div", "setting-row");
       this.exportBtn = el("button", "soft-button");
       this.exportBtn.append("导出 JSON");
@@ -299,6 +393,8 @@
       const sKeys = el("section", "setting");
       const hKeys = el("h2");
       hKeys.append(createIcon("keys"), "快捷键");
+      const kPalette = el("div", "key-line");
+      kPalette.append("快捷命令条", el("kbd", "", mac ? "⌘K" : "Ctrl+K"));
       const kDrawer = el("div", "key-line");
       this.drawerShortcutEl = el("kbd", "", mac ? "⌥S" : "Alt+S");
       kDrawer.append("展开 / 收起抽屉", this.drawerShortcutEl);
@@ -313,7 +409,7 @@
       kGlobalPin.append("全局固定", this.pinShortcutEl);
       this.shortcutsBtn = el("button", "text-button");
       this.shortcutsBtn.append("调整全局快捷键 ", createIcon("arrow"));
-      sKeys.append(hKeys, kDrawer, kSearch, kRename, kLocalPin, kGlobalPin, this.shortcutsBtn);
+      sKeys.append(hKeys, kPalette, kDrawer, kSearch, kRename, kLocalPin, kGlobalPin, this.shortcutsBtn);
 
       settingsDialog.append(heading, sDrawer, sClean, sBackup, sKeys);
       this.settingsBackdrop.append(settingsDialog);
@@ -337,14 +433,47 @@
       this.shell.append(
         header,
         this.fallbackBanner,
+        this.favsGrid,
         this.content,
         footer,
         this.toast,
+        this.undoToast,
         this.menu,
         this.settingsBackdrop,
         this.consentBackdrop
       );
       this.container.append(this.shell);
+
+      // Command Palette (Cmd+K / Ctrl+K)
+      this.paletteBackdrop = el("div", "tk-palette-backdrop");
+      this.paletteBackdrop.dataset.scope = this.paletteContainer ? "viewport" : "shell";
+      this.paletteBackdrop.setAttribute("role", "dialog");
+      this.paletteBackdrop.setAttribute("aria-modal", "true");
+      this.paletteBackdrop.setAttribute("aria-label", "快捷命令条");
+
+      this.paletteDialog = el("div", "tk-palette");
+      const palHead = el("div", "tk-palette-head");
+      palHead.append(createIcon("search"));
+      this.paletteInput = el("input", "tk-palette-input");
+      this.paletteInput.type = "text";
+      this.paletteInput.placeholder = "搜标签、休眠固定、Favorites、文件夹或命令…";
+      this.paletteInput.setAttribute("aria-label", "命令条搜索");
+      this.paletteInput.autocomplete = "off";
+      this.paletteInput.spellcheck = false;
+      palHead.append(this.paletteInput, el("kbd", "", "Esc"));
+
+      this.paletteList = el("div", "tk-palette-list");
+      this.paletteList.setAttribute("role", "listbox");
+
+      const palFoot = el("div", "tk-palette-foot");
+      palFoot.append(
+        el("span", "", "↑↓ 移动 · ↵ 执行 · Esc 关闭"),
+        el("span", "", `独页 ${mac ? "⌘K" : "Ctrl+K"}`)
+      );
+
+      this.paletteDialog.append(palHead, this.paletteList, palFoot);
+      this.paletteBackdrop.append(this.paletteDialog);
+      (this.paletteContainer || this.shell).append(this.paletteBackdrop);
     }
 
     notify(text, error = false) {
@@ -352,6 +481,490 @@
       this.toast.classList.toggle("error", error);
       this.toast.textContent = text;
       this.toastTimer = setTimeout(() => { this.toast.textContent = ""; }, error ? 6500 : 3500);
+    }
+
+    // ================= 5-SECOND UNDO CLEAR TOAST =================
+    syncUndoToast(undoClear) {
+      if (!undoClear || !undoClear.id || !undoClear.count || undoClear.expiresAt <= Date.now()) {
+        this.hideUndoToast();
+        return;
+      }
+      const sameBatch = this.undoState && this.undoState.id === undoClear.id;
+      if (!sameBatch) {
+        this.undoState = {
+          id: undoClear.id,
+          count: undoClear.count,
+          expiresAt: undoClear.expiresAt,
+          durationMs: 5000
+        };
+      } else {
+        this.undoState.expiresAt = undoClear.expiresAt;
+        this.undoState.count = undoClear.count;
+      }
+      this.undoToastMsg.textContent = `已清空 ${this.undoState.count} 个临时标签`;
+      this.undoToast.classList.add("show");
+      this.startUndoTicker();
+    }
+
+    startUndoTicker() {
+      clearInterval(this.undoTicker);
+      const tick = () => {
+        if (!this.undoState) {
+          this.hideUndoToast();
+          return;
+        }
+        const remain = this.undoState.expiresAt - Date.now();
+        if (remain <= 0) {
+          this.hideUndoToast();
+          return;
+        }
+        const secs = Math.max(1, Math.ceil(remain / 1000));
+        this.undoToastBtnLabel.textContent = `撤销 (${secs}s)`;
+        const ratio = Math.max(0, Math.min(1, remain / this.undoState.durationMs));
+        this.undoToastBar.style.transform = `scaleX(${ratio})`;
+      };
+      tick();
+      this.undoTicker = setInterval(tick, 100);
+    }
+
+    hideUndoToast() {
+      clearInterval(this.undoTicker);
+      this.undoTicker = null;
+      this.undoState = null;
+      this.undoToast.classList.remove("show");
+      this.undoToastBar.style.transform = "scaleX(0)";
+    }
+
+    // ================= COMMAND PALETTE (Cmd+K / Ctrl+K) =================
+    openPalette(initialQuery = "") {
+      this.closeMenu();
+      this.paletteOpen = true;
+      this.paletteInput.value = initialQuery;
+      this.paletteIndex = 0;
+      this.paletteBackdrop.classList.add("open");
+      this.renderPalette();
+      requestAnimationFrame(() => {
+        this.paletteInput.focus();
+        this.paletteInput.select();
+      });
+      if (!this.model) this.refresh().catch(() => {});
+    }
+
+    closePalette() {
+      if (!this.paletteOpen) return;
+      this.paletteOpen = false;
+      this.paletteBackdrop.classList.remove("open");
+      this.paletteInput.blur();
+    }
+
+    togglePalette() {
+      if (this.paletteOpen) this.closePalette();
+      else this.openPalette();
+    }
+
+    buildPaletteItems(query) {
+      const q = query.trim();
+      const model = this.model;
+      if (!model) return [];
+
+      const activeTab = model.tabs.find(t => t.active) || null;
+      const folderNames = new Map((model.folders || []).map(f => [f.id, f.name]));
+      const candidates = [];
+
+      const pushCandidate = (item, searchHaystack, baseBoost = 0) => {
+        const s = q ? fuzzyScore(q, searchHaystack) : (10 + baseBoost);
+        if (s > 0) candidates.push({ ...item, score: s + baseBoost });
+      };
+
+      // 1. High-frequency commands
+      const commands = [];
+      if (activeTab?.drifted && activeTab.pinnedId) {
+        commands.push({
+          group: "快捷命令",
+          id: "cmd-reset-active",
+          title: "复位当前固定标签到原 URL",
+          sub: shortUrl(activeTab.pinnedUrl),
+          icon: "reset",
+          badge: "↺ 复位",
+          badgeAccent: true,
+          keywords: "reset 复位 原url pinned",
+          boost: 40,
+          run: () => this.run(async () => {
+            await this.send("resetPinnedUrl", { pinnedId: activeTab.pinnedId });
+            return "已复位回原固定 URL";
+          })
+        });
+      }
+
+      const isRail = model.settings?.drawerMode === "rail";
+      commands.push({
+        group: "快捷命令",
+        id: "cmd-toggle-mode",
+        title: isRail ? "切换缩起形态：4px 隐形左缘" : "切换缩起形态：48px 图标窄轨",
+        sub: "在 4px 隐形左缘与 48px 图标窄轨间切换",
+        icon: isRail ? "edge" : "rail",
+        badge: "命令",
+        keywords: "mode edge rail 4px 48px 窄轨 左缘 形态 缩起",
+        boost: 12,
+        run: () => this.run(async () => {
+          const nextMode = isRail ? "edge" : "rail";
+          await this.send("settings", { drawerMode: nextMode });
+          return nextMode === "rail" ? "已切换为 48px 图标窄轨" : "已切换为 4px 隐形左缘";
+        })
+      });
+
+      const isPinnedDrawer = Boolean(model.settings?.drawerPinned);
+      commands.push({
+        group: "快捷命令",
+        id: "cmd-pin-drawer",
+        title: isPinnedDrawer ? "取消固定展开抽屉（移开自动收起）" : "固定展开左侧抽屉",
+        sub: "切换抽屉常驻或自动收起",
+        icon: isPinnedDrawer ? "dock" : "dockFilled",
+        badge: "命令",
+        keywords: "dock pin drawer 固定 展开 收起 抽屉",
+        boost: 10,
+        run: () => this.run(async () => {
+          await this.send("settings", { drawerPinned: !isPinnedDrawer });
+          return !isPinnedDrawer ? "已固定展开抽屉" : "已取消固定，移开自动收起";
+        })
+      });
+
+      commands.push({
+        group: "快捷命令",
+        id: "cmd-clear-today",
+        title: "一键 Clear 清空当前窗口临时标签",
+        sub: "归档清空 Today 临时标签，支持 5 秒撤销",
+        icon: "broom",
+        badge: "Clear",
+        keywords: "clear today 清空 清理 归档 临时",
+        boost: 11,
+        run: () => this.triggerClearToday()
+      });
+
+      commands.push({
+        group: "快捷命令",
+        id: "cmd-new-folder",
+        title: "新建 Pinned 文件夹",
+        sub: "在 Pinned 区创建单层文件夹并重命名",
+        icon: "folderPlus",
+        badge: "命令",
+        keywords: "folder new 新建 文件夹 pinned",
+        boost: 9,
+        run: () => {
+          this.onRequestExpand?.();
+          this.run(async () => {
+            const folder = await this.send("createFolder", { name: "新建文件夹" });
+            this.pendingRenameFolderId = folder?.id || null;
+          });
+        }
+      });
+
+      if (activeTab && !activeTab.favoriteId) {
+        commands.push({
+          group: "快捷命令",
+          id: "cmd-toggle-pin-active",
+          title: activeTab.pinned ? "取消固定当前标签" : "固定当前标签到 Pinned",
+          sub: activeTab.alias || activeTab.title,
+          icon: activeTab.pinned ? "unpin" : "pin",
+          badge: mac ? "⌘⇧Y" : "Ctrl+Shift+Y",
+          keywords: "pin unpin 固定 取消固定 当前",
+          boost: 10,
+          run: () => this.run(() => activeTab.pinned && activeTab.pinnedId
+            ? this.send("unpinPinned", { pinnedId: activeTab.pinnedId })
+            : this.send("pin", { tabId: activeTab.id }))
+        });
+      }
+
+      if (activeTab) {
+        if (activeTab.favoriteId) {
+          commands.push({
+            group: "快捷命令",
+            id: "cmd-remove-fav-active",
+            title: "将当前标签移出 Favorites 宫格",
+            sub: activeTab.alias || activeTab.title,
+            icon: "starOff",
+            badge: "Favorites",
+            keywords: "favorite unfav 移出 常用 宫格",
+            boost: 8,
+            run: () => this.run(async () => {
+              await this.send("removeFavorite", { favoriteId: activeTab.favoriteId });
+              return "已移出 Favorites";
+            })
+          });
+        } else {
+          commands.push({
+            group: "快捷命令",
+            id: "cmd-add-fav-active",
+            title: "将当前标签加入 Favorites 宫格",
+            sub: activeTab.alias || activeTab.title,
+            icon: "star",
+            badge: "Favorites",
+            keywords: "favorite add 加入 常用 宫格 收藏",
+            boost: 9,
+            run: () => this.run(async () => {
+              await this.send("addFavorite", { tabId: activeTab.id });
+              return "已加入 Favorites 宫格";
+            })
+          });
+        }
+      }
+
+      commands.push({
+        group: "快捷命令",
+        id: "cmd-new-tab",
+        title: "新建空白标签页",
+        sub: "在当前窗口新建标签",
+        icon: "plus",
+        badge: "命令",
+        keywords: "new tab 新建 标签",
+        boost: 5,
+        run: () => this.run(() => this.send("newTab"))
+      });
+
+      commands.push({
+        group: "快捷命令",
+        id: "cmd-toggle-archive",
+        title: this.view === "archive" ? "返回标签列表" : `查看本地归档（${model.archives?.length || 0}）`,
+        sub: "浏览或恢复已归档网页",
+        icon: "archive",
+        badge: "归档",
+        keywords: "archive 归档 历史 恢复",
+        boost: 4,
+        run: () => {
+          this.onRequestExpand?.();
+          this.toggleArchiveView();
+        }
+      });
+
+      commands.push({
+        group: "快捷命令",
+        id: "cmd-settings",
+        title: "打开设置",
+        sub: "抽屉偏好、自动清理与 JSON 备份",
+        icon: "gear",
+        badge: "设置",
+        keywords: "settings 设置 备份 快捷键",
+        boost: 3,
+        run: () => {
+          this.onRequestExpand?.();
+          this.openSettings();
+        }
+      });
+
+      if (this.surface === "drawer") {
+        commands.push({
+          group: "快捷命令",
+          id: "cmd-open-sidepanel",
+          title: "打开 Chrome 原生 Side Panel",
+          sub: "与抽屉共享实时状态",
+          icon: "side",
+          badge: "双模",
+          keywords: "sidepanel 原生 侧栏",
+          boost: 2,
+          run: () => this.run(async () => {
+            await this.send("openSidePanel");
+            return "已打开原生侧栏";
+          })
+        });
+      }
+
+      for (const cmd of commands) {
+        pushCandidate(cmd, `${cmd.title} ${cmd.sub} ${cmd.keywords}`, cmd.boost || 0);
+      }
+
+      // 2. Favorites
+      for (const fav of model.favorites || []) {
+        const title = fav.alias || fav.title || fav.pinnedUrl;
+        pushCandidate({
+          group: "Favorites",
+          id: `fav:${fav.id}`,
+          title,
+          sub: shortUrl(fav.url || fav.pinnedUrl),
+          favIconUrl: fav.favIconUrl,
+          icon: "star",
+          badge: fav.active ? "当前" : (fav.loaded ? "已开" : "休眠"),
+          badgeAccent: fav.active,
+          run: () => this.run(() => this.send("activateFavorite", { favoriteId: fav.id }))
+        }, `${title} ${fav.url} ${fav.pinnedUrl} favorite 常用`, 26);
+      }
+
+      // 3. Open Tabs (Live Pinned + Today, excluding Favorites already listed above)
+      for (const tab of model.tabs || []) {
+        if (tab.favoriteId) continue;
+        const title = tab.alias || tab.title || tab.url;
+        const fName = tab.folderId ? folderNames.get(tab.folderId) : "";
+        pushCandidate({
+          group: tab.pinned ? "固定标签" : "打开的标签页",
+          id: `tab:${tab.id}`,
+          title,
+          sub: fName ? `${fName} · ${shortUrl(tab.url)}` : shortUrl(tab.url),
+          favIconUrl: tab.favIconUrl,
+          icon: "page",
+          badge: tab.active ? "当前" : (tab.drifted ? "已偏离" : (tab.pinned ? "Pinned" : "Today")),
+          badgeAccent: tab.active || tab.drifted,
+          run: () => this.run(() => this.send("focus", { tabId: tab.id }))
+        }, `${title} ${tab.url} ${fName}`, tab.active ? 22 : (tab.pinned ? 18 : 14));
+      }
+
+      // 4. Sleeping Pinned Tabs
+      for (const node of model.pinnedLayout || []) {
+        const list = node.type === "tab" ? [node] : (node.items || []);
+        const fName = node.type === "folder" ? node.folder.name : "";
+        for (const item of list) {
+          if (!item.sleeping) continue;
+          const title = item.alias || item.title || item.pinnedUrl;
+          pushCandidate({
+            group: "休眠 Pinned",
+            id: `sleep:${item.pinnedId}`,
+            title,
+            sub: fName ? `${fName} · ${shortUrl(item.pinnedUrl)}` : shortUrl(item.pinnedUrl),
+            favIconUrl: item.favIconUrl,
+            icon: "moon",
+            badge: "休眠 · 唤醒",
+            run: () => this.run(async () => {
+              await this.send("wakePinned", { pinnedId: item.pinnedId });
+              return `已唤醒「${title}」`;
+            })
+          }, `${title} ${item.pinnedUrl} ${fName} sleep 休眠 pinned`, 16);
+        }
+      }
+
+      // 5. Folders
+      for (const node of model.pinnedLayout || []) {
+        if (node.type !== "folder") continue;
+        const folder = node.folder;
+        const count = (node.items || []).length;
+        pushCandidate({
+          group: "文件夹",
+          id: `folder:${folder.id}`,
+          title: folder.name,
+          sub: `${count} 个固定标签 · 点击展开并筛选`,
+          icon: folder.collapsed ? "folder" : "folderOpen",
+          badge: folder.collapsed ? "已折叠" : "文件夹",
+          run: () => {
+            this.onRequestExpand?.();
+            this.run(async () => {
+              if (folder.collapsed) {
+                await this.send("toggleFolder", { folderId: folder.id, collapsed: false });
+              }
+              this.view = "open";
+              this.searchInput.value = folder.name;
+              this.render();
+            });
+          }
+        }, `${folder.name} folder 文件夹`, 15);
+      }
+
+      // Sort cleanly: when browsing without query, keep logical groups contiguous; when searching, sort by fuzzy score!
+      if (!q) {
+        const groupOrder = {
+          "Favorites": 1,
+          "固定标签": 2,
+          "休眠 Pinned": 3,
+          "文件夹": 4,
+          "打开的标签页": 5,
+          "快捷命令": 6
+        };
+        candidates.sort((a, b) => (groupOrder[a.group] || 9) - (groupOrder[b.group] || 9) || b.score - a.score);
+      } else {
+        candidates.sort((a, b) => b.score - a.score);
+      }
+      const top = candidates.slice(0, q ? 24 : 20);
+
+      // If user typed a URL-like string, offer direct open
+      if (q && /^(https?:\/\/|[a-z0-9-]+(\.[a-z0-9-]+)+([/:?#].*)?)$/i.test(q)) {
+        const targetUrl = /^https?:\/\//i.test(q) ? q : `https://${q}`;
+        top.push({
+          group: "直达网址",
+          id: `open-url:${targetUrl}`,
+          title: `在新标签页打开 ${targetUrl}`,
+          sub: targetUrl,
+          icon: "arrow",
+          badge: "打开",
+          run: () => this.run(() => this.send("newTab", { url: targetUrl }))
+        });
+      }
+
+      return top;
+    }
+
+    renderPalette() {
+      const q = this.paletteInput.value;
+      const items = this.buildPaletteItems(q);
+      this.paletteItems = items;
+      if (this.paletteIndex >= items.length) this.paletteIndex = Math.max(0, items.length - 1);
+
+      const frag = document.createDocumentFragment();
+      if (!items.length) {
+        frag.append(el("div", "tk-pal-empty", "没有找到匹配的标签、文件夹或命令"));
+      } else {
+        let lastGroup = null;
+        items.forEach((item, idx) => {
+          if (item.group !== lastGroup) {
+            lastGroup = item.group;
+            frag.append(el("div", "tk-pal-group", item.group));
+          }
+          const btn = el("button", "tk-pal-item");
+          btn.type = "button";
+          btn.dataset.palIndex = String(idx);
+          btn.setAttribute("role", "option");
+          const selected = idx === this.paletteIndex;
+          btn.classList.toggle("selected", selected);
+          btn.setAttribute("aria-selected", String(selected));
+
+          const iconWrap = el("span", "tk-pal-icon");
+          if (item.favIconUrl && /^(https?:\/\/|data:image\/)/i.test(item.favIconUrl)) {
+            const img = el("img");
+            img.alt = "";
+            img.referrerPolicy = "no-referrer";
+            img.src = item.favIconUrl;
+            img.addEventListener("error", () => {
+              img.remove();
+              iconWrap.append(createIcon(item.icon || "page"));
+            }, { once: true });
+            iconWrap.append(img);
+          } else {
+            iconWrap.append(createIcon(item.icon || "page"));
+          }
+
+          const main = el("span", "tk-pal-main");
+          main.append(el("span", "tk-pal-title", item.title));
+          if (item.sub) main.append(el("span", "tk-pal-sub", item.sub));
+
+          btn.append(iconWrap, main);
+          if (item.badge) {
+            btn.append(el("span", `tk-pal-badge${item.badgeAccent ? " accent" : ""}`, item.badge));
+          }
+          frag.append(btn);
+        });
+      }
+      this.paletteList.replaceChildren(frag);
+      const selectedEl = this.paletteList.querySelector(".tk-pal-item.selected");
+      selectedEl?.scrollIntoView({ block: "nearest" });
+    }
+
+    executePaletteItem(index = this.paletteIndex) {
+      const item = this.paletteItems[index];
+      if (!item) return;
+      this.closePalette();
+      item.run?.();
+    }
+
+    async triggerClearToday() {
+      if (this.busy || !this.model) return;
+      const query = this.searchInput.value.trim();
+      await this.run(async () => {
+        const res = await this.send("clearToday", { query });
+        if (res?.closed > 0 && res.batchId) {
+          this.syncUndoToast({
+            id: res.batchId,
+            count: res.closed,
+            expiresAt: res.expiresAt || (Date.now() + 5000)
+          });
+          return undefined;
+        }
+        return res?.failed ? `清理失败 ${res.failed} 个标签` : "当前窗口没有可清空的临时标签";
+      });
     }
 
     async send(type, params = {}) {
@@ -376,6 +989,8 @@
       if (!data) return;
       this.model = data;
       this.onStateChange?.(data);
+      this.syncUndoToast(data.undoClear || null);
+      if (this.paletteOpen) this.renderPalette();
       if (this.editing || this.dragging || this.menuTarget) {
         this.dirty = true;
         return;
@@ -441,7 +1056,147 @@
 
       this.drawerShortcutEl.textContent = shortcuts?.toggleDrawer || (mac ? "⌥S" : "Alt+S");
       this.pinShortcutEl.textContent = shortcuts?.togglePin || shortcut || "未分配";
-      this.versionEl.textContent = `v${version || "1.4.0"}`;
+      this.versionEl.textContent = `v${version || "1.4.1"}`;
+    }
+
+    renderFavorites(showEmptyDropHint = false) {
+      const favorites = this.model?.favorites || [];
+      this.favoritesById = new Map(favorites.map(f => [f.id, f]));
+
+      if (this.view === "archive") {
+        this.favsGrid.hidden = true;
+        return;
+      }
+
+      if (!favorites.length) {
+        this.favsGrid.classList.toggle("drop-hint", showEmptyDropHint);
+        this.favsGrid.hidden = !showEmptyDropHint;
+        if (showEmptyDropHint) {
+          const ph = el("div", "fav-drop-placeholder");
+          ph.append(createIcon("star"), el("span", "", "松手加入 Favorites 宫格"));
+          this.favsGrid.replaceChildren(ph);
+        } else {
+          this.favsGrid.replaceChildren();
+        }
+        return;
+      }
+
+      this.favsGrid.classList.remove("drop-hint");
+      this.favsGrid.hidden = false;
+
+      const frag = document.createDocumentFragment();
+      for (const fav of favorites) {
+        const tile = el("button", "fav-tile");
+        tile.type = "button";
+        tile.dataset.favoriteId = fav.id;
+        tile.draggable = true;
+        tile.classList.toggle("loaded", Boolean(fav.loaded));
+        tile.classList.toggle("sleeping", !fav.loaded);
+        tile.classList.toggle("active", Boolean(fav.active));
+        tile.classList.toggle("drifted", Boolean(fav.drifted));
+
+        const title = fav.alias || fav.title || fav.pinnedUrl;
+        const statusStr = fav.active ? "当前活跃" : (fav.loaded ? "已打开" : "休眠（点击秒唤醒）");
+        tile.title = `${title} · ${statusStr}\n${fav.url}`;
+        tile.setAttribute("aria-label", `${title}（${statusStr}）`);
+        if (fav.active) tile.setAttribute("aria-current", "page");
+
+        tile.append(createFaviconEl(fav.url, fav.favIconUrl, "fav-icon"));
+        tile.append(el("span", "fav-dot"));
+        if (fav.drifted) tile.append(el("span", "fav-drifted-dot"));
+        frag.append(tile);
+      }
+      this.favsGrid.replaceChildren(frag);
+    }
+
+    createPinnedRow(entry) {
+      const row = el("article", "row");
+      const key = entry.tabId != null ? String(entry.tabId) : entry.pinnedId;
+      row.dataset.id = key;
+      row.dataset.pinnedId = entry.pinnedId;
+      row.dataset.kind = entry.sleeping ? "pinned-sleeping" : "tab";
+      row.dataset.pinned = "true";
+      row.dataset.sleeping = String(Boolean(entry.sleeping));
+      row.dataset.drifted = String(Boolean(entry.drifted));
+      if (entry.folderId) row.dataset.folderId = entry.folderId;
+      row.draggable = true;
+      row.classList.toggle("active", Boolean(entry.active && !entry.sleeping));
+      row.classList.toggle("sleeping", Boolean(entry.sleeping));
+      row.classList.toggle("drifted", Boolean(entry.drifted));
+
+      const titleBtn = el("button", "row-title");
+      const title = entry.alias || entry.title || entry.pinnedUrl || entry.url;
+      if (entry.active && !entry.sleeping) titleBtn.setAttribute("aria-current", "page");
+      titleBtn.title = entry.sleeping
+        ? `${title}（已休眠 · 点击秒唤醒）\n${entry.pinnedUrl}`
+        : (entry.drifted
+          ? `${title}\n当前：${entry.url}\n原固定：${entry.pinnedUrl}`
+          : `${title}\n${entry.url}`);
+
+      titleBtn.append(
+        createFaviconEl(entry.url, entry.favIconUrl, "favicon"),
+        el("span", "title-text", title)
+      );
+      row.append(titleBtn);
+
+      if (entry.sleeping) {
+        row.append(el("span", "sleep-tag", "休眠"));
+      } else if (entry.drifted) {
+        const dot = el("span", "drifted-dot");
+        dot.title = "已偏离原固定 URL，悬停点击 ↺ 复位";
+        row.append(dot);
+      }
+
+      const actions = el("div", "row-actions");
+      if (entry.sleeping) {
+        const wakeBtn = el("button");
+        wakeBtn.dataset.action = "wakePinned";
+        wakeBtn.title = "唤醒打开";
+        wakeBtn.setAttribute("aria-label", "唤醒打开");
+        wakeBtn.append(createIcon("wake"));
+
+        const moreBtn = el("button", "row-more");
+        moreBtn.dataset.action = "more";
+        moreBtn.title = "更多操作";
+        moreBtn.setAttribute("aria-label", "更多操作");
+        moreBtn.setAttribute("aria-haspopup", "menu");
+        moreBtn.append(createIcon("dots"));
+
+        const unpinBtn = el("button");
+        unpinBtn.dataset.action = "unpinPinned";
+        unpinBtn.title = "取消固定 / 移出 Pinned";
+        unpinBtn.setAttribute("aria-label", "取消固定 / 移出 Pinned");
+        unpinBtn.append(createIcon("unpin"));
+
+        actions.append(wakeBtn, moreBtn, unpinBtn);
+      } else {
+        if (entry.drifted) {
+          const resetBtn = el("button", "act-reset");
+          resetBtn.dataset.action = "resetPinnedUrl";
+          resetBtn.title = `复位回原固定 URL：${entry.pinnedUrl}`;
+          resetBtn.setAttribute("aria-label", "复位回原固定 URL");
+          resetBtn.append(createIcon("reset"));
+          actions.append(resetBtn);
+        }
+
+        const moreBtn = el("button", "row-more");
+        moreBtn.dataset.action = "more";
+        moreBtn.title = "更多操作";
+        moreBtn.setAttribute("aria-label", "更多操作");
+        moreBtn.setAttribute("aria-haspopup", "menu");
+        moreBtn.append(createIcon("dots"));
+
+        const sleepBtn = el("button");
+        sleepBtn.dataset.action = "sleepPinned";
+        sleepBtn.title = "关闭标签页并休眠保留";
+        sleepBtn.setAttribute("aria-label", "关闭标签页并休眠保留");
+        sleepBtn.append(createIcon("close"));
+
+        actions.append(moreBtn, sleepBtn);
+      }
+
+      row.append(actions);
+      return row;
     }
 
     createTabRow(entry, archived = false) {
@@ -463,31 +1218,19 @@
         titleBtn.title += `\n${status[entry.status] || "已归档"} · ${new Date(entry.archivedAt).toLocaleString()}${entry.restoreStatus ? ` · ${restored[entry.restoreStatus] || ""}` : ""}`;
       }
 
-      const fav = el("span", "favicon");
-      fav.setAttribute("aria-hidden", "true");
-      const fallbackSvg = createIcon("page");
-      fav.append(fallbackSvg);
-      if (!archived && /^(https?:\/\/|data:image\/)/i.test(entry.favIconUrl || "")) {
-        const img = el("img");
-        img.alt = "";
-        img.referrerPolicy = "no-referrer";
-        img.loading = "lazy";
-        img.addEventListener("load", () => { fallbackSvg.style.visibility = "hidden"; }, { once: true });
-        img.addEventListener("error", () => img.remove(), { once: true });
-        img.src = entry.favIconUrl;
-        fav.append(img);
-      }
-
-      titleBtn.append(fav, el("span", "title-text", title));
+      titleBtn.append(
+        createFaviconEl(entry.url, archived ? "" : entry.favIconUrl, "favicon"),
+        el("span", "title-text", title)
+      );
       row.append(titleBtn);
 
       if (!archived) {
         const actions = el("div", "row-actions");
         const pinBtn = el("button", "row-pin");
         pinBtn.dataset.action = "pin";
-        pinBtn.title = entry.pinned ? "取消固定" : "固定标签";
-        pinBtn.setAttribute("aria-label", pinBtn.title);
-        pinBtn.append(createIcon(entry.pinned ? "unpin" : "pin"));
+        pinBtn.title = "固定到 Pinned";
+        pinBtn.setAttribute("aria-label", "固定到 Pinned");
+        pinBtn.append(createIcon("pin"));
 
         const moreBtn = el("button", "row-more");
         moreBtn.dataset.action = "more";
@@ -508,7 +1251,7 @@
       return row;
     }
 
-    createFolderBlock(folder, childTabs, query) {
+    createFolderBlock(folder, childItems, query) {
       const block = el("div", "folder-block");
       block.dataset.folderId = folder.id;
 
@@ -522,13 +1265,13 @@
       const toggleBtn = el("button", "folder-toggle");
       toggleBtn.dataset.folderToggle = folder.id;
       toggleBtn.setAttribute("aria-expanded", String(!isCollapsed));
-      toggleBtn.title = `${folder.name}（${childTabs.length} 个标签）`;
+      toggleBtn.title = `${folder.name}（${childItems.length} 个固定标签）`;
 
       const chev = createIcon("chevron");
       chev.classList.add("folder-chevron");
       const fIcon = createIcon(isCollapsed ? "folder" : "folderOpen");
       fIcon.classList.add("folder-icon");
-      toggleBtn.append(chev, fIcon, el("span", "folder-name", folder.name), el("span", "folder-count", childTabs.length));
+      toggleBtn.append(chev, fIcon, el("span", "folder-name", folder.name), el("span", "folder-count", childItems.length));
 
       const actions = el("div", "row-actions");
       const editBtn = el("button");
@@ -551,13 +1294,13 @@
       if (!isCollapsed) {
         const childrenWrap = el("div", "folder-children");
         childrenWrap.dataset.folderDrop = folder.id;
-        if (!childTabs.length) {
+        if (!childItems.length) {
           const emptyDrop = el("div", "folder-empty", "拖入标签以固定到此文件夹");
           emptyDrop.dataset.folderDrop = folder.id;
           childrenWrap.append(emptyDrop);
         } else {
-          for (const tab of childTabs) {
-            childrenWrap.append(this.createTabRow(tab, false));
+          for (const item of childItems) {
+            childrenWrap.append(this.createPinnedRow(item));
           }
         }
         block.append(childrenWrap);
@@ -578,20 +1321,22 @@
     render() {
       if (!this.model || this.editing || this.dragging || this.menuTarget) return;
       this.updateControls();
+      this.renderFavorites(false);
 
       const archived = this.view === "archive";
       const all = archived ? this.model.archives : this.model.tabs;
       this.entries = new Map(all.map(entry => [String(entry.id), entry]));
+      this.pinnedById = new Map();
       this.foldersById = new Map((this.model.folders || []).map(folder => [folder.id, folder]));
 
       const query = this.searchInput.value.trim().toLowerCase();
-      const matchesTab = entry => !query || `${entry.alias || ""} ${entry.title || ""} ${entry.url || ""}`.toLowerCase().includes(query);
+      const matchesEntry = entry => !query || `${entry.alias || ""} ${entry.title || ""} ${entry.url || ""} ${entry.pinnedUrl || ""}`.toLowerCase().includes(query);
 
       const scrollTop = this.content.scrollTop;
       const fragment = document.createDocumentFragment();
 
       if (archived) {
-        const visible = all.filter(matchesTab);
+        const visible = all.filter(matchesEntry);
         if (query && !visible.length) {
           const empty = el("p", "empty-view");
           empty.append(createIcon("search"), "没有找到匹配的归档");
@@ -609,21 +1354,21 @@
           fragment.append(section);
         }
       } else {
-        const tabsById = new Map(this.model.tabs.map(tab => [tab.id, tab]));
         const pinnedNodes = [];
         let visiblePinnedCount = 0;
 
         for (const node of this.model.pinnedLayout || []) {
           if (node.type === "tab") {
-            const tab = tabsById.get(node.tabId);
-            if (tab && matchesTab(tab)) {
-              pinnedNodes.push({ type: "tab", tab });
+            this.pinnedById.set(node.pinnedId, node);
+            if (matchesEntry(node)) {
+              pinnedNodes.push({ type: "tab", entry: node });
               visiblePinnedCount++;
             }
           } else if (node.type === "folder") {
-            const allChildren = (node.tabIds || []).map(id => tabsById.get(id)).filter(Boolean);
+            const allChildren = node.items || [];
+            for (const item of allChildren) this.pinnedById.set(item.pinnedId, item);
             const nameMatch = query && node.folder.name.toLowerCase().includes(query);
-            const visibleChildren = (!query || nameMatch) ? allChildren : allChildren.filter(matchesTab);
+            const visibleChildren = (!query || nameMatch) ? allChildren : allChildren.filter(matchesEntry);
             if (!query || nameMatch || visibleChildren.length) {
               pinnedNodes.push({ type: "folder", folder: node.folder, children: visibleChildren });
               visiblePinnedCount += visibleChildren.length;
@@ -631,7 +1376,7 @@
           }
         }
 
-        const ordinary = this.model.tabs.filter(tab => !tab.pinned && matchesTab(tab));
+        const ordinary = this.model.tabs.filter(tab => !tab.pinned && !tab.favoriteId && matchesEntry(tab));
 
         if (query && !pinnedNodes.length && !ordinary.length) {
           const empty = el("p", "empty-view");
@@ -649,16 +1394,21 @@
             pinned.append(el("p", "empty", query ? "没有匹配的固定项" : "拖入常用标签，或新建文件夹分类管理"));
           } else {
             for (const item of pinnedNodes) {
-              if (item.type === "tab") pinned.append(this.createTabRow(item.tab, false));
+              if (item.type === "tab") pinned.append(this.createPinnedRow(item.entry));
               else pinned.append(this.createFolderBlock(item.folder, item.children, query));
             }
           }
 
           const today = this.zone("today", "Today", "sun", ordinary.length);
-          const clearBtn = el("button", "section-action", "Clear");
+          const clearBtn = el("button", "section-action");
           clearBtn.dataset.clear = "";
-          clearBtn.title = query ? "归档匹配的未固定网页，保留受保护标签" : "归档所有窗口的未固定网页，保留受保护标签";
-          clearBtn.disabled = !ordinary.some(tab => !tab.protection);
+          clearBtn.append(createIcon("broom"), "Clear");
+          clearBtn.title = query
+            ? "清空当前窗口匹配的临时标签（支持 5 秒撤销）"
+            : "一键清空当前窗口的临时标签（支持 5 秒撤销）";
+          const activeWin = this.model.tabs.find(t => t.active)?.windowId;
+          const clearable = ordinary.some(tab => !tab.protection && (activeWin == null || tab.windowId === activeWin));
+          clearBtn.disabled = !clearable;
           today.firstElementChild.append(clearBtn);
 
           const multi = new Set(this.model.tabs.map(tab => tab.windowId)).size > 1;
@@ -699,17 +1449,45 @@
       this.menu.hidden = true;
       target.el.classList.remove("menu-open");
       if (refocus) {
-        const focusEl = target.el.querySelector(".row-title, .folder-toggle");
+        const focusEl = target.el.matches?.(".fav-tile") ? target.el : target.el.querySelector(".row-title, .folder-toggle");
         focusEl?.focus({ preventScroll: true });
       }
       if (this.dirty) this.refresh().catch(() => {});
     }
 
+    openFavoriteMenu(tile, clientX, clientY, keyboard = false) {
+      this.closeMenu();
+      const fav = this.favoritesById.get(tile.dataset.favoriteId);
+      if (!fav) return;
+      this.menuTarget = { kind: "favorite", id: fav.id, el: tile };
+      this.menu.dataset.scroll = String(this.content.scrollTop);
+      tile.classList.add("menu-open");
+
+      this.menu.replaceChildren();
+      if (fav.loaded) {
+        if (fav.drifted) {
+          this.appendMenuButton("resetFavoriteUrl", "reset", "复位原固定 URL");
+        }
+        this.appendMenuButton("sleepFavorite", "moon", "休眠（关闭标签页）");
+      } else {
+        this.appendMenuButton("activateFavorite", "wake", "唤醒打开");
+      }
+      this.menu.append(el("hr"));
+      this.appendMenuButton("moveFavoriteToPinned", "pin", "移至 Pinned 区");
+      this.appendMenuButton("copyFavorite", "copy", "复制链接");
+      this.menu.append(el("hr"));
+      this.appendMenuButton("removeFavorite", "starOff", "移出 Favorites", "", true);
+
+      this.positionMenu(clientX, clientY, keyboard);
+    }
+
     openTabMenu(row, clientX, clientY, keyboard = false) {
       this.closeMenu();
-      const entry = this.entries.get(row.dataset.id);
+      const isPinned = row.dataset.pinned === "true";
+      const pinnedEntry = row.dataset.pinnedId ? this.pinnedById.get(row.dataset.pinnedId) : null;
+      const entry = pinnedEntry || this.entries.get(row.dataset.id);
       if (!entry) return;
-      this.menuTarget = { kind: "tab", id: row.dataset.id, el: row };
+      this.menuTarget = { kind: isPinned ? "pinned" : "tab", id: row.dataset.id, pinnedId: row.dataset.pinnedId || null, el: row };
       this.menu.dataset.scroll = String(this.content.scrollTop);
       this.selectedId = row.dataset.id;
       row.classList.add("menu-open");
@@ -720,20 +1498,52 @@
       if (archived) {
         this.appendMenuButton("restore", "back", "恢复网页");
         this.appendMenuButton("copy", "copy", "复制链接");
-      } else {
-        this.appendMenuButton("pin", entry.pinned ? "unpin" : "pin", entry.pinned ? "取消固定" : "固定标签", "P");
-        if (webUrl(entry.url)) this.appendMenuButton("rename", "edit", "重命名", "F2");
+      } else if (isPinned && pinnedEntry) {
+        if (pinnedEntry.sleeping) {
+          this.appendMenuButton("wakePinned", "wake", "唤醒打开");
+        } else {
+          if (pinnedEntry.drifted) {
+            this.appendMenuButton("resetPinnedUrl", "reset", "复位原固定 URL");
+          }
+          this.appendMenuButton("sleepPinned", "moon", "休眠（关闭标签页保留）");
+        }
+        this.appendMenuButton("addFavorite", "star", "加入 Favorites 宫格");
+        if (webUrl(pinnedEntry.url || pinnedEntry.pinnedUrl)) {
+          this.appendMenuButton("rename", "edit", "重命名", "F2");
+        }
 
-        // Folder actions for open tabs
         this.menu.append(el("hr"));
         const folders = this.model?.folders || [];
-        if (entry.folderId) {
+        if (pinnedEntry.folderId) {
           this.appendMenuButton("removeFromFolder", "ungroup", "移出当前文件夹");
         }
         if (folders.length) {
           this.menu.append(el("div", "menu-label", "移入文件夹"));
           for (const folder of folders) {
-            if (folder.id === entry.folderId) continue;
+            if (folder.id === pinnedEntry.folderId) continue;
+            const btn = this.appendMenuButton("moveToFolder", "folder", folder.name);
+            btn.dataset.targetFolderId = folder.id;
+          }
+        }
+        this.appendMenuButton("createFolderWithTab", "folderPlus", "新建文件夹并移入");
+
+        this.menu.append(el("hr"));
+        this.appendMenuButton("copy", "copy", "复制链接");
+        if (!pinnedEntry.sleeping && pinnedEntry.tabId != null) {
+          this.appendMenuButton("window", "window", "移至新窗口");
+        }
+        this.menu.append(el("hr"));
+        this.appendMenuButton("unpinPinned", "unpin", "取消固定 / 移出 Pinned", "", true);
+      } else {
+        this.appendMenuButton("pin", "pin", "固定到 Pinned", "P");
+        this.appendMenuButton("addFavorite", "star", "加入 Favorites 宫格");
+        if (webUrl(entry.url)) this.appendMenuButton("rename", "edit", "重命名", "F2");
+
+        this.menu.append(el("hr"));
+        const folders = this.model?.folders || [];
+        if (folders.length) {
+          this.menu.append(el("div", "menu-label", "移入文件夹"));
+          for (const folder of folders) {
             const btn = this.appendMenuButton("moveToFolder", "folder", folder.name);
             btn.dataset.targetFolderId = folder.id;
           }
@@ -794,8 +1604,10 @@
     }
 
     startTabRename(row) {
-      const entry = this.entries.get(row.dataset.id);
-      if (!entry || this.view === "archive" || !webUrl(entry.url) || this.editing) return;
+      const pinnedEntry = row.dataset.pinnedId ? this.pinnedById.get(row.dataset.pinnedId) : null;
+      const entry = pinnedEntry || this.entries.get(row.dataset.id);
+      const targetUrl = entry?.url || entry?.pinnedUrl;
+      if (!entry || this.view === "archive" || !webUrl(targetUrl) || this.editing) return;
       this.editing = row;
       const input = el("input", "inline-name");
       input.setAttribute("aria-label", "侧栏名称");
@@ -815,7 +1627,11 @@
         input.remove();
         if (focus) row.querySelector(".row-title")?.focus({ preventScroll: true });
         if (save && input.value !== (entry.alias || entry.title)) {
-          this.run(() => this.send("rename", { tabId: entry.id, title: input.value }));
+          if (pinnedEntry && pinnedEntry.sleeping) {
+            this.run(() => this.send("rename", { pinnedId: pinnedEntry.pinnedId, title: input.value }));
+          } else {
+            this.run(() => this.send("rename", { tabId: pinnedEntry ? pinnedEntry.tabId : entry.id, title: input.value }));
+          }
         } else if (this.dirty) {
           this.refresh().catch(() => {});
         }
@@ -872,33 +1688,124 @@
       input.addEventListener("blur", () => finish(true, false), { once: true });
     }
 
+    performFavoriteAction(action, tile) {
+      const fav = this.favoritesById.get(tile.dataset.favoriteId);
+      if (!fav) return;
+      switch (action) {
+        case "activateFavorite":
+          this.run(() => this.send("activateFavorite", { favoriteId: fav.id }));
+          break;
+        case "sleepFavorite":
+          this.run(async () => {
+            await this.send("sleepFavorite", { favoriteId: fav.id });
+            return `「${fav.alias || fav.title}」已休眠`;
+          });
+          break;
+        case "resetFavoriteUrl":
+          this.run(async () => {
+            await this.send("resetFavoriteUrl", { favoriteId: fav.id });
+            return "已复位回原固定 URL";
+          });
+          break;
+        case "moveFavoriteToPinned":
+          this.run(async () => {
+            await this.send("moveFavoriteToPinned", { favoriteId: fav.id });
+            return "已移至 Pinned 区";
+          });
+          break;
+        case "removeFavorite":
+          this.run(async () => {
+            await this.send("removeFavorite", { favoriteId: fav.id, unpin: true });
+            return "已移出 Favorites";
+          });
+          break;
+        case "copyFavorite":
+          this.run(async () => {
+            await copyText(fav.url || fav.pinnedUrl);
+            return "链接已复制";
+          });
+          break;
+      }
+    }
+
     performTabAction(action, row, event, extra = {}) {
-      const entry = this.entries.get(row.dataset.id);
+      const pinnedEntry = row.dataset.pinnedId ? this.pinnedById.get(row.dataset.pinnedId) : null;
+      const entry = pinnedEntry || this.entries.get(row.dataset.id);
       if (!entry) return;
+      const tabId = pinnedEntry ? pinnedEntry.tabId : entry.id;
+      const pinnedId = pinnedEntry ? pinnedEntry.pinnedId : null;
+
       switch (action) {
         case "more": {
           const box = row.getBoundingClientRect();
-          this.openTabMenu(row, box.right - 196, box.bottom + 2, event?.detail === 0);
+          this.openTabMenu(row, box.right - 204, box.bottom + 2, event?.detail === 0);
           break;
         }
         case "rename": this.startTabRename(row); break;
-        case "copy": this.run(async () => { await copyText(entry.url); return "链接已复制"; }); break;
-        case "pin": this.run(() => this.send("pin", { tabId: entry.id })); break;
-        case "removeFromFolder": this.run(() => this.send("removeFromFolder", { tabId: entry.id })); break;
+        case "copy": this.run(async () => { await copyText(entry.url || entry.pinnedUrl); return "链接已复制"; }); break;
+        case "pin":
+          if (pinnedId) this.run(() => this.send("unpinPinned", { pinnedId }));
+          else this.run(() => this.send("pin", { tabId }));
+          break;
+        case "sleepPinned":
+          this.run(async () => {
+            await this.send("sleepPinned", { pinnedId, tabId });
+            return `「${entry.alias || entry.title}」已休眠保留在 Pinned`;
+          });
+          break;
+        case "wakePinned":
+          this.run(async () => {
+            await this.send("wakePinned", { pinnedId });
+            return `已唤醒「${entry.alias || entry.title}」`;
+          });
+          break;
+        case "resetPinnedUrl":
+          this.run(async () => {
+            await this.send("resetPinnedUrl", { pinnedId, tabId });
+            return `已复位「${entry.alias || entry.title}」回原固定 URL`;
+          });
+          break;
+        case "unpinPinned":
+          this.run(async () => {
+            await this.send("unpinPinned", { pinnedId, tabId });
+            return "已取消固定并移出 Pinned";
+          });
+          break;
+        case "addFavorite":
+          this.run(async () => {
+            await this.send("addFavorite", pinnedId ? { pinnedId } : { tabId });
+            return "已加入顶部 Favorites 宫格";
+          });
+          break;
+        case "removeFromFolder":
+          this.run(() => this.send("removeFromFolder", { tabId, pinnedId }));
+          break;
         case "moveToFolder":
-          this.run(() => this.send("moveToFolder", { tabId: entry.id, folderId: extra.folderId }));
+          this.run(() => this.send("moveToFolder", { tabId, pinnedId, folderId: extra.folderId }));
           break;
         case "createFolderWithTab":
           this.run(async () => {
-            const folder = await this.send("createFolder", { name: "新建文件夹", tabId: entry.id });
+            const folder = await this.send("createFolder", { name: "新建文件夹", tabId, pinnedId });
             this.pendingRenameFolderId = folder?.id || null;
             return "已创建文件夹并固定标签";
           });
           break;
-        case "window": this.run(() => this.send("moveToNewWindow", { tabId: entry.id })); break;
-        case "close": this.run(() => this.send("closeTab", { tabId: entry.id })); break;
-        case "restore": this.run(async () => { await this.send("restore", { archiveId: entry.id }); return "已打开归档网页"; }); break;
-        case "focus": this.run(() => this.send("focus", { tabId: entry.id })); break;
+        case "window":
+          if (tabId != null) this.run(() => this.send("moveToNewWindow", { tabId }));
+          break;
+        case "close":
+          if (tabId != null) this.run(() => this.send("closeTab", { tabId }));
+          break;
+        case "restore":
+          this.run(async () => { await this.send("restore", { archiveId: entry.id }); return "已打开归档网页"; });
+          break;
+        case "focus":
+          if (pinnedEntry?.sleeping) {
+            this.run(() => this.send("wakePinned", { pinnedId }));
+          } else if (tabId != null) {
+            this.run(() => this.send("focus", { tabId }));
+          }
+          break;
       }
     }
 
@@ -908,7 +1815,7 @@
       switch (action) {
         case "folderMore": {
           const box = folderRow.getBoundingClientRect();
-          this.openFolderMenu(folderRow, box.right - 196, box.bottom + 2, event?.detail === 0);
+          this.openFolderMenu(folderRow, box.right - 204, box.bottom + 2, event?.detail === 0);
           break;
         }
         case "renameFolder": this.startFolderRename(folderRow); break;
@@ -923,7 +1830,7 @@
     }
 
     clearDropMark() {
-      this.dropMark?.classList.remove("drag-before", "drag-after", "drop-end", "drag-into");
+      this.dropMark?.classList.remove("drag-before", "drag-after", "drop-end", "drag-into", "drag-over-zone");
       this.dropMark = null;
     }
 
@@ -931,11 +1838,61 @@
       this.clearDropMark();
       this.dragging?.el.classList.remove("dragging");
       this.dragging = null;
+      this.renderFavorites(false);
       if (this.dirty) this.refresh().catch(() => {});
     }
 
     resolveDropTarget(event) {
       if (!this.dragging) return null;
+
+      // Favorites zone drop handling
+      const favZone = event.target.closest('[data-zone="favorites"]');
+      if (favZone) {
+        if (this.dragging.kind === "folder") return null;
+        const tile = event.target.closest(".fav-tile");
+        if (this.dragging.kind === "favorite") {
+          if (!tile || tile.dataset.favoriteId === this.dragging.id) return null;
+          const rect = tile.getBoundingClientRect();
+          const after = event.clientX >= rect.left + rect.width / 2;
+          return {
+            mark: tile,
+            className: after ? "drag-after" : "drag-before",
+            command: "reorderFavorite",
+            params: { favoriteId: this.dragging.id, targetId: tile.dataset.favoriteId, after }
+          };
+        }
+        // Dragging a tab or pinned item into Favorites grid
+        let index = null;
+        if (tile) {
+          const tiles = [...this.favsGrid.querySelectorAll(".fav-tile")];
+          const pos = tiles.indexOf(tile);
+          const rect = tile.getBoundingClientRect();
+          if (pos >= 0) index = pos + Number(event.clientX >= rect.left + rect.width / 2);
+        }
+        return {
+          mark: tile || favZone,
+          className: tile ? "drag-into" : "drag-over-zone",
+          command: "addFavorite",
+          params: this.dragging.kind === "pinned"
+            ? { pinnedId: this.dragging.pinnedId, index }
+            : { tabId: this.dragging.tabId, index }
+        };
+      }
+
+      // Dropping a favorite onto Pinned or Today
+      if (this.dragging.kind === "favorite") {
+        const zone = event.target.closest("[data-zone]");
+        if (zone?.dataset.zone === "pinned") {
+          return {
+            mark: zone,
+            className: "drop-end",
+            command: "moveFavoriteToPinned",
+            params: { favoriteId: this.dragging.id }
+          };
+        }
+        return null;
+      }
+
       const zone = event.target.closest("[data-zone]");
       if (!zone || zone.dataset.zone === "archive") return null;
 
@@ -960,11 +1917,17 @@
         if (row && !row.dataset.folderId) {
           const rect = row.getBoundingClientRect();
           const after = event.clientY >= rect.top + rect.height / 2;
+          const isPinnedRow = Boolean(row.dataset.pinnedId);
           return {
             mark: row,
             className: after ? "drag-after" : "drag-before",
             command: "reorderFolder",
-            params: { folderId: this.dragging.id, anchorKind: "tab", anchorId: Number(row.dataset.id), after }
+            params: {
+              folderId: this.dragging.id,
+              anchorKind: isPinnedRow ? "pinned" : "tab",
+              anchorId: isPinnedRow ? row.dataset.pinnedId : Number(row.dataset.id),
+              after
+            }
           };
         }
         return {
@@ -975,23 +1938,22 @@
         };
       }
 
-      // Dragging a TAB
-      const tabId = Number(this.dragging.id);
+      // Dragging a TAB (live or sleeping pinned)
+      const tabId = this.dragging.tabId ?? null;
+      const pinnedId = this.dragging.pinnedId ?? null;
       const pinned = zone.dataset.zone === "pinned";
 
       if (pinned) {
-        // Drop into empty folder drop box
         const emptyBox = event.target.closest(".folder-empty");
         if (emptyBox) {
           return {
             mark: emptyBox,
             className: "drag-into",
             command: "place",
-            params: { tabId, pinned: true, folderId: emptyBox.dataset.folderDrop }
+            params: { tabId, pinnedId, pinned: true, folderId: emptyBox.dataset.folderDrop }
           };
         }
 
-        // Drop onto folder header: middle 56% drops INTO folder; top/bottom 22% drops BEFORE/AFTER folder at top-level!
         const folderRow = event.target.closest(".folder-row");
         if (folderRow) {
           const folderId = folderRow.dataset.folderId;
@@ -1002,7 +1964,7 @@
               mark: folderRow,
               className: "drag-before",
               command: "place",
-              params: { tabId, pinned: true, folderId: null, anchorKind: "folder", anchorId: folderId, after: false }
+              params: { tabId, pinnedId, pinned: true, folderId: null, anchorKind: "folder", anchorId: folderId, after: false }
             };
           }
           if (ratio > 0.78) {
@@ -1010,66 +1972,68 @@
               mark: folderRow,
               className: "drag-after",
               command: "place",
-              params: { tabId, pinned: true, folderId: null, anchorKind: "folder", anchorId: folderId, after: true }
+              params: { tabId, pinnedId, pinned: true, folderId: null, anchorKind: "folder", anchorId: folderId, after: true }
             };
           }
           return {
             mark: folderRow,
             className: "drag-into",
             command: "place",
-            params: { tabId, pinned: true, folderId }
+            params: { tabId, pinnedId, pinned: true, folderId }
           };
         }
 
-        // Drop onto a tab row (inside folder or top-level pinned)
         const row = event.target.closest(".row");
         if (row) {
-          if (Number(row.dataset.id) === tabId) return null;
+          if (pinnedId && row.dataset.pinnedId === pinnedId) return null;
+          if (tabId != null && row.dataset.kind !== "pinned-sleeping" && Number(row.dataset.id) === tabId) return null;
           const rect = row.getBoundingClientRect();
           const after = event.clientY >= rect.top + rect.height / 2;
           const targetFolderId = row.dataset.folderId || null;
+          const anchorIsPinned = Boolean(row.dataset.pinnedId);
           return {
             mark: row,
             className: after ? "drag-after" : "drag-before",
             command: "place",
             params: {
               tabId,
+              pinnedId,
               pinned: true,
               folderId: targetFolderId,
-              anchorKind: "tab",
-              anchorId: Number(row.dataset.id),
+              anchorKind: anchorIsPinned ? "pinned" : "tab",
+              anchorId: anchorIsPinned ? row.dataset.pinnedId : Number(row.dataset.id),
               after
             }
           };
         }
 
-        // Drop on folder children container background
         const folderWrap = event.target.closest("[data-folder-drop]");
         if (folderWrap) {
           return {
             mark: folderWrap,
             className: "drop-end",
             command: "place",
-            params: { tabId, pinned: true, folderId: folderWrap.dataset.folderDrop }
+            params: { tabId, pinnedId, pinned: true, folderId: folderWrap.dataset.folderDrop }
           };
         }
 
-        // Drop on Pinned section heading or empty space
         const sectionHeader = event.target.closest(".section-heading");
         if (sectionHeader) {
           const firstItem = zone.querySelector(".folder-row, .row");
           if (firstItem) {
             const isFolder = firstItem.classList.contains("folder-row");
+            const isPinnedRow = Boolean(firstItem.dataset.pinnedId);
             return {
               mark: firstItem,
               className: "drag-before",
               command: "place",
               params: {
                 tabId,
+                pinnedId,
                 pinned: true,
                 folderId: null,
-                anchorKind: isFolder ? "folder" : "tab",
-                anchorId: isFolder ? firstItem.dataset.folderId : Number(firstItem.dataset.id),
+                anchorKind: isFolder ? "folder" : (isPinnedRow ? "pinned" : "tab"),
+                anchorId: isFolder ? firstItem.dataset.folderId : (isPinnedRow ? firstItem.dataset.pinnedId : Number(firstItem.dataset.id)),
                 after: false
               }
             };
@@ -1080,13 +2044,13 @@
           mark: zone,
           className: "drop-end",
           command: "place",
-          params: { tabId, pinned: true, folderId: null, anchorId: null, after: true }
+          params: { tabId, pinnedId, pinned: true, folderId: null, anchorId: null, after: true }
         };
       }
 
       // Drop in Today zone
       const row = event.target.closest(".row");
-      if (row && Number(row.dataset.id) === tabId) return null;
+      if (row && tabId != null && Number(row.dataset.id) === tabId) return null;
       const group = event.target.closest("[data-window]");
       const sectionHeader = event.target.closest(".section-heading");
       const anchor = row || (sectionHeader ? zone.querySelector(".row") : null);
@@ -1097,6 +2061,7 @@
         command: "place",
         params: {
           tabId,
+          pinnedId,
           pinned: false,
           folderId: null,
           anchorKind: "tab",
@@ -1132,10 +2097,71 @@
         throw new Error("无法解析 JSON 文件。");
       }
       const res = await this.send("import", { payload, mode: "merge" });
-      return `已导入：别名 ${res.aliases}、文件夹 ${res.folders}、归档 ${res.archives}`;
+      return `已导入：常用 ${res.favorites || 0}、别名 ${res.aliases}、文件夹 ${res.folders}、归档 ${res.archives}`;
     }
 
     bindEvents() {
+      // Command Palette trigger button in header
+      this.cmdTriggerBtn.addEventListener("click", event => {
+        event.preventDefault();
+        event.stopPropagation();
+        this.openPalette();
+      });
+
+      // Undo Clear button
+      this.undoToastBtn.addEventListener("click", () => {
+        if (!this.undoState) return;
+        const batchId = this.undoState.id;
+        this.hideUndoToast();
+        this.run(async () => {
+          const res = await this.send("undoClear", { batchId });
+          return `已撤销，完整恢复 ${res.restored} 个标签页`;
+        });
+      });
+
+      // Favorites Grid clicks, contextmenu & drag
+      this.favsGrid.addEventListener("click", event => {
+        const tile = event.target.closest(".fav-tile");
+        if (!tile) return;
+        this.performFavoriteAction("activateFavorite", tile);
+      });
+
+      this.favsGrid.addEventListener("contextmenu", event => {
+        const tile = event.target.closest(".fav-tile");
+        if (!tile) return;
+        event.preventDefault();
+        this.openFavoriteMenu(tile, event.clientX, event.clientY);
+      });
+
+      this.favsGrid.addEventListener("dragstart", event => {
+        const tile = event.target.closest(".fav-tile");
+        if (!tile) { event.preventDefault(); return; }
+        this.dragging = { kind: "favorite", id: tile.dataset.favoriteId, el: tile };
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", `fav:${tile.dataset.favoriteId}`);
+        tile.classList.add("dragging");
+      });
+
+      this.favsGrid.addEventListener("dragover", event => {
+        this.clearDropMark();
+        const target = this.resolveDropTarget(event);
+        if (!target) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        this.dropMark = target.mark;
+        this.dropMark.classList.add(target.className);
+      });
+
+      this.favsGrid.addEventListener("drop", event => {
+        const target = this.resolveDropTarget(event);
+        if (!target) return;
+        event.preventDefault();
+        this.endDrag();
+        this.run(() => this.send(target.command, target.params));
+      });
+
+      this.favsGrid.addEventListener("dragend", () => this.endDrag());
+
       // Content clicks
       this.content.addEventListener("click", event => {
         if (event.target.closest("[data-create-folder]")) {
@@ -1146,18 +2172,7 @@
           return;
         }
         if (event.target.closest("[data-clear]")) {
-          if (this.busy || !this.model) return;
-          const btn = event.target.closest("[data-clear]");
-          btn.textContent = "归档中…";
-          btn.disabled = true;
-          const query = this.searchInput.value.trim().toLowerCase();
-          const targets = this.model.tabs.filter(
-            tab => !tab.pinned && !tab.protection && `${tab.alias} ${tab.title} ${tab.url}`.toLowerCase().includes(query)
-          );
-          this.run(async () => {
-            const res = await this.send("clear", { entries: targets.map(({ id, url }) => ({ id, url })) });
-            return `已归档 ${res.closed} 个，可从底栏恢复${res.failed ? ` · ${res.failed} 个关闭失败` : ""}`;
-          });
+          this.triggerClearToday();
           return;
         }
         const winCollapse = event.target.closest("[data-collapse-window]");
@@ -1196,8 +2211,9 @@
         const action = event.target.closest("[data-action]")?.dataset.action;
         if (action) this.performTabAction(action, row, event);
         else if (this.view === "archive") this.performTabAction("restore", row);
+        else if (row.dataset.sleeping === "true") this.performTabAction("wakePinned", row);
         else if (!event.detail) this.performTabAction("focus", row);
-        else if (event.detail === 1) this.clickTimer = setTimeout(() => this.performTabAction("focus", row), 240);
+        else if (event.detail === 1) this.clickTimer = setTimeout(() => this.performTabAction("focus", row), 220);
       });
 
       this.content.addEventListener("dblclick", event => {
@@ -1245,6 +2261,7 @@
         const folderId = btn.dataset.targetFolderId;
         this.closeMenu(true);
         if (target.kind === "folder") this.performFolderAction(action, target.el);
+        else if (target.kind === "favorite") this.performFavoriteAction(action, target.el);
         else this.performTabAction(action, target.el, null, { folderId });
       });
 
@@ -1256,7 +2273,7 @@
         if (this.menuTarget && Number(this.menu.dataset.scroll) !== this.content.scrollTop) this.closeMenu();
       }, { passive: true });
 
-      // Drag & Drop
+      // Drag & Drop inside content
       this.content.addEventListener("dragstart", event => {
         if (this.view !== "open" || this.editing) { event.preventDefault(); return; }
         const folderRow = event.target.closest(".folder-row");
@@ -1271,10 +2288,20 @@
         const row = event.target.closest(".row");
         if (!row) { event.preventDefault(); return; }
         clearTimeout(this.clickTimer);
-        this.dragging = { kind: "tab", id: Number(row.dataset.id), el: row };
+        const isSleeping = row.dataset.sleeping === "true";
+        const pinnedId = row.dataset.pinnedId || null;
+        const tabId = isSleeping ? null : Number(row.dataset.id);
+        this.dragging = {
+          kind: pinnedId ? "pinned" : "tab",
+          id: pinnedId || tabId,
+          tabId,
+          pinnedId,
+          el: row
+        };
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData("text/plain", `tab:${row.dataset.id}`);
         row.classList.add("dragging");
+        if (!(this.model?.favorites || []).length) this.renderFavorites(true);
       });
 
       this.content.addEventListener("dragover", event => {
@@ -1301,10 +2328,83 @@
 
       this.content.addEventListener("dragend", () => this.endDrag());
 
+      // Command Palette events
+      this.paletteBackdrop.addEventListener("pointerdown", event => {
+        if (event.target === this.paletteBackdrop) this.closePalette();
+      });
+
+      this.paletteInput.addEventListener("input", () => {
+        this.paletteIndex = 0;
+        this.renderPalette();
+      });
+
+      this.paletteInput.addEventListener("keydown", event => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          this.closePalette();
+        } else if (event.key === "ArrowDown") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (this.paletteItems.length) {
+            this.paletteIndex = (this.paletteIndex + 1) % this.paletteItems.length;
+            this.renderPalette();
+          }
+        } else if (event.key === "ArrowUp") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (this.paletteItems.length) {
+            this.paletteIndex = (this.paletteIndex - 1 + this.paletteItems.length) % this.paletteItems.length;
+            this.renderPalette();
+          }
+        } else if (event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          this.executePaletteItem(this.paletteIndex);
+        }
+      });
+
+      this.paletteList.addEventListener("mousemove", event => {
+        const btn = event.target.closest(".tk-pal-item");
+        if (!btn) return;
+        const idx = Number(btn.dataset.palIndex);
+        if (Number.isInteger(idx) && idx !== this.paletteIndex) {
+          this.paletteIndex = idx;
+          this.paletteList.querySelectorAll(".tk-pal-item").forEach((node, i) => {
+            node.classList.toggle("selected", i === idx);
+            node.setAttribute("aria-selected", String(i === idx));
+          });
+        }
+      });
+
+      this.paletteList.addEventListener("click", event => {
+        const btn = event.target.closest(".tk-pal-item");
+        if (!btn) return;
+        const idx = Number(btn.dataset.palIndex);
+        if (Number.isInteger(idx)) this.executePaletteItem(idx);
+      });
+
       // Keyboard navigation scoped to shell
       this.shell.addEventListener("keydown", event => {
         if (event.isComposing || this.editing) return;
         const key = event.key;
+
+        if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && (event.code === "KeyK" || key.toLowerCase() === "k")) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.togglePalette();
+          return;
+        }
+
+        if (this.paletteOpen) {
+          if (key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            this.closePalette();
+          }
+          return;
+        }
 
         if (!this.consentBackdrop.hidden) {
           if (key === "Escape") { event.preventDefault(); event.stopPropagation(); this.consentBackdrop.hidden = true; }
@@ -1392,7 +2492,10 @@
         }
 
         if (focusedTab) {
-          if (this.view === "open" && (key === "F2" || key === "Enter") && webUrl(this.entries.get(focusedTab.dataset.id)?.url)) {
+          const targetEntry = focusedTab.dataset.pinnedId
+            ? this.pinnedById.get(focusedTab.dataset.pinnedId)
+            : this.entries.get(focusedTab.dataset.id);
+          if (this.view === "open" && (key === "F2" || key === "Enter") && webUrl(targetEntry?.url || targetEntry?.pinnedUrl)) {
             event.preventDefault();
             event.stopPropagation();
             this.startTabRename(focusedTab);
