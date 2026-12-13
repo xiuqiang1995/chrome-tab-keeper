@@ -158,3 +158,21 @@ test("1.4.1 双模 Port 同步：Favorites / Pinned 休眠 / Clear+Undo 在抽�
   assert.equal(spState.undoClear, null);
   assert.equal(spState.tabs.some(t => t.url === "https://example.test/today"), true);
 });
+
+test("原生侧栏与网页浮层抽屉互斥广播：侧栏开启时 sidepanelOpen=true，关闭后立即恢复 false", async () => {
+  const env = makeEnv();
+  const contentPort = makePort({ tab: { id: 1, windowId: 1, incognito: false } });
+  const sidePanelPort = makePort({ tab: null });
+
+  env.hub.attachPort(contentPort);
+  await env.enqueue(async () => {});
+  assert.equal(contentPort.messages.filter(m => m.type === "state").at(-1).data.sidepanelOpen, false);
+
+  env.hub.attachPort(sidePanelPort);
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(contentPort.messages.filter(m => m.type === "state").at(-1).data.sidepanelOpen, true);
+
+  sidePanelPort.disconnect();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(contentPort.messages.filter(m => m.type === "state").at(-1).data.sidepanelOpen, false);
+});

@@ -11,9 +11,10 @@
 
   // Port transport with auto-reconnect + sendMessage fallback (never touches storage.local directly)
   class PortTransport {
-    constructor({ onState, onToggleDrawer }) {
+    constructor({ onState, onToggleDrawer, onInvalidated }) {
       this.onState = onState;
       this.onToggleDrawer = onToggleDrawer;
+      this.onInvalidated = onInvalidated;
       this.port = null;
       this.pending = new Map();
       this.reqId = 0;
@@ -22,8 +23,29 @@
       this.connect();
     }
 
+    isContextInvalidated() {
+      try {
+        return !chrome?.runtime?.id;
+      } catch {
+        return true;
+      }
+    }
+
+    dispose() {
+      this.disposed = true;
+      clearTimeout(this.reconnectTimer);
+      try { this.port?.disconnect(); } catch {}
+      this.port = null;
+      this.pending.clear();
+    }
+
     connect() {
       if (this.disposed || this.port) return;
+      if (this.isContextInvalidated()) {
+        this.dispose();
+        this.onInvalidated?.();
+        return;
+      }
       try {
         const port = chrome.runtime.connect({ name: "tab-keeper-ui" });
         this.port = port;
@@ -47,6 +69,11 @@
             waiter.reject(new Error("连接已重置，正在重连…"));
           }
           this.pending.clear();
+          if (this.isContextInvalidated()) {
+            this.dispose();
+            this.onInvalidated?.();
+            return;
+          }
           if (!this.disposed) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = setTimeout(() => this.connect(), 800);
@@ -54,10 +81,19 @@
         });
       } catch {
         this.port = null;
+        if (this.isContextInvalidated()) {
+          this.dispose();
+          this.onInvalidated?.();
+        }
       }
     }
 
     async send(type, params = {}) {
+      if (this.isContextInvalidated()) {
+        this.dispose();
+        this.onInvalidated?.();
+        throw new Error("扩展已更新，请刷新页面。");
+      }
       if (this.port) {
         try {
           return await new Promise((resolve, reject) => {
@@ -69,10 +105,18 @@
           // Fall through to one-shot sendMessage when SW wakes up
         }
       }
-      const res = await chrome.runtime.sendMessage({ type, ...params });
-      if (!res?.ok) throw new Error(res?.error || "请刷新页面或重试。");
-      this.connect();
-      return res.data;
+      try {
+        const res = await chrome.runtime.sendMessage({ type, ...params });
+        if (!res?.ok) throw new Error(res?.error || "请刷新页面或重试。");
+        this.connect();
+        return res.data;
+      } catch (error) {
+        if (this.isContextInvalidated()) {
+          this.dispose();
+          this.onInvalidated?.();
+        }
+        throw error;
+      }
     }
   }
 
@@ -177,21 +221,37 @@
     let drawerPinned = false;
     let drawerMode = "edge";
     let hoverPeek = true;
+    let sidepanelOpen = false;
     let peekTimer = null;
     let leaveTimer = null;
     let pointerInEdgeZone = false;
     let currentModel = null;
+    const lifecycle = new AbortController();
+
+    function teardown() {
+      clearTimeout(peekTimer);
+      clearTimeout(leaveTimer);
+      lifecycle.abort();
+      host.remove();
+      globalThis.__tabKeeperDrawerMounted = false;
+    }
 
     function syncVisualState() {
-      const open = drawerPinned || drawerOpen;
+      const suppressed = sidepanelOpen;
+      const open = !suppressed && (drawerPinned || drawerOpen);
       overlay.dataset.open = String(open);
       overlay.dataset.floating = String(!drawerPinned);
       host.dataset.open = String(open);
       host.dataset.mode = drawerMode;
       host.dataset.pinned = String(drawerPinned);
+      host.dataset.suppressed = String(suppressed);
       host.dataset.palette = String(Boolean(view?.paletteOpen));
 
-      if (drawerMode === "rail") {
+      if (suppressed) {
+        edgeTrigger.hidden = true;
+        rail.hidden = true;
+        rail.dataset.hidden = "true";
+      } else if (drawerMode === "rail") {
         edgeTrigger.hidden = true;
         rail.hidden = false;
         rail.dataset.hidden = String(open);
@@ -209,7 +269,7 @@
     }
 
     function armPeekOpen() {
-      if (!hoverPeek || drawerPinned || drawerOpen || view.paletteOpen) return;
+      if (sidepanelOpen || !hoverPeek || drawerPinned || drawerOpen || view.paletteOpen) return;
       clearTimeout(leaveTimer);
       if (peekTimer) return;
       edgeTrigger.dataset.peeking = "true";
@@ -359,7 +419,8 @@
         currentModel = data;
         view.applyModel(data);
       },
-      onToggleDrawer: () => toggleDrawer()
+      onToggleDrawer: () => toggleDrawer(),
+      onInvalidated: () => teardown()
     });
 
     const view = new TabKeeperView({
@@ -374,6 +435,7 @@
       },
       onStateChange: data => {
         currentModel = data;
+        sidepanelOpen = Boolean(data.sidepanelOpen);
         const settings = data.settings || {};
         drawerMode = settings.drawerMode === "rail" ? "rail" : "edge";
         drawerPinned = Boolean(settings.drawerPinned);
@@ -401,7 +463,7 @@
 
     // 14px invisible left-edge hit zone via passive pointermove (never blocks host page clicks!)
     window.addEventListener("pointermove", event => {
-      if (drawerMode !== "edge" || !hoverPeek || drawerPinned || drawerOpen || view.paletteOpen) {
+      if (sidepanelOpen || drawerMode !== "edge" || !hoverPeek || drawerPinned || drawerOpen || view.paletteOpen) {
         if (pointerInEdgeZone) {
           pointerInEdgeZone = false;
           cancelPeekArm();
@@ -416,14 +478,14 @@
         pointerInEdgeZone = false;
         cancelPeekArm();
       }
-    }, { passive: true });
+    }, { passive: true, signal: lifecycle.signal });
 
     document.documentElement.addEventListener("pointerleave", event => {
       if (event.clientX > EDGE_HIT_WIDTH) {
         pointerInEdgeZone = false;
         cancelPeekArm();
       }
-    }, { passive: true });
+    }, { passive: true, signal: lifecycle.signal });
 
     // Direct hover/click on the 4px visual pill
     edgePill.addEventListener("pointerenter", () => {
@@ -469,7 +531,7 @@
       if (!path.includes(host)) {
         closeDrawer(false);
       }
-    }, true);
+    }, { capture: true, signal: lifecycle.signal });
 
     // Rail buttons
     railExpandBtn.addEventListener("click", () => openDrawer());
@@ -518,7 +580,7 @@
         event.stopPropagation();
         toggleDrawer();
       }
-    }, true);
+    }, { capture: true, signal: lifecycle.signal });
 
     // Reconnect on tab return to visible
     document.addEventListener("visibilitychange", () => {
@@ -526,7 +588,7 @@
         transport.connect();
         if (currentModel) view.refresh().catch(() => {});
       }
-    });
+    }, { signal: lifecycle.signal });
 
     document.documentElement.append(host);
     syncVisualState();

@@ -6,11 +6,18 @@ export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
   const ports = new Map();
   let broadcastTimer = null;
 
+  function hasSidepanelPort() {
+    for (const meta of ports.values()) {
+      if (meta.kind === "sidepanel") return true;
+    }
+    return false;
+  }
+
   function broadcastNow() {
     if (!ports.size) return Promise.resolve();
     return enqueue(async () => {
       if (!ports.size) return;
-      const data = await keeper.model();
+      const data = { ...(await keeper.model()), sidepanelOpen: hasSidepanelPort() };
       for (const port of [...ports.keys()]) {
         try {
           port.postMessage({ type: "state", data });
@@ -79,7 +86,9 @@ export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
     ports.set(port, { kind, tabId });
 
     port.onDisconnect.addListener(() => {
+      const removed = ports.get(port);
       ports.delete(port);
+      if (removed?.kind === "sidepanel") scheduleBroadcast();
     });
 
     port.onMessage.addListener(msg => {
@@ -107,9 +116,10 @@ export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
     });
 
     enqueue(async () => {
-      const data = await keeper.model();
+      const data = { ...(await keeper.model()), sidepanelOpen: hasSidepanelPort() };
       try { port.postMessage({ type: "state", data }); } catch {}
     }).catch(() => {});
+    if (kind === "sidepanel") scheduleBroadcast();
 
     return true;
   }
