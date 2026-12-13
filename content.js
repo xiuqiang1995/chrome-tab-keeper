@@ -189,8 +189,8 @@
 
     const railModeBtn = document.createElement("button");
     railModeBtn.className = "tk-rail-btn";
-    railModeBtn.title = "切回 4px 隐形左缘";
-    railModeBtn.setAttribute("aria-label", "切回 4px 隐形左缘");
+    railModeBtn.title = "改为收起后隐藏到左边";
+    railModeBtn.setAttribute("aria-label", "改为收起后隐藏到左边");
     railModeBtn.append(createIcon("edge"));
 
     const railSettingsBtn = document.createElement("button");

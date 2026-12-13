@@ -222,8 +222,8 @@
 
       if (this.surface === "drawer") {
         this.modeQuickBtn = el("button", "icon-button");
-        this.modeQuickBtn.title = "切换收起形态（4px 左缘 / 48px 图标窄轨）";
-        this.modeQuickBtn.setAttribute("aria-label", "切换收起形态");
+        this.modeQuickBtn.title = "切换收起时的样子（隐藏到左边 / 保留图标条）";
+        this.modeQuickBtn.setAttribute("aria-label", "切换收起时的样子");
         this.modeQuickBtn.append(createIcon("rail"));
 
         this.pinDrawerBtn = el("button", "icon-button");
@@ -316,31 +316,31 @@
       // Section 1: Drawer & Dual Mode
       const sDrawer = el("section", "setting");
       const hDrawer = el("h2");
-      hDrawer.append(createIcon("side"), "抽屉与双模融合");
+      hDrawer.append(createIcon("side"), "侧栏显示");
       const modeSeg = el("div", "segmented");
       this.modeEdgeBtn = el("button");
       this.modeEdgeBtn.dataset.drawerMode = "edge";
-      this.modeEdgeBtn.append(createIcon("edge"), "4px 隐形左缘");
+      this.modeEdgeBtn.append(createIcon("edge"), "收起后隐藏");
       this.modeRailBtn = el("button");
       this.modeRailBtn.dataset.drawerMode = "rail";
-      this.modeRailBtn.append(createIcon("rail"), "48px 图标窄轨");
+      this.modeRailBtn.append(createIcon("rail"), "保留图标条");
       modeSeg.append(this.modeEdgeBtn, this.modeRailBtn);
 
       const hoverLine = el("div", "toggle-line");
-      hoverLine.append(el("span", "", "左缘 14px 热区 120ms 防误触 Peek"));
+      hoverLine.append(el("span", "", "鼠标贴左边自动滑出"));
       this.hoverPeekBtn = el("button", "toggle-pill", "已开启");
       this.hoverPeekBtn.setAttribute("aria-pressed", "true");
       hoverLine.append(this.hoverPeekBtn);
 
       const pinLine = el("div", "toggle-line");
-      pinLine.append(el("span", "", "默认固定展开抽屉"));
-      this.pinDefaultBtn = el("button", "toggle-pill", "未固定");
+      pinLine.append(el("span", "", "固定展开不自动收起"));
+      this.pinDefaultBtn = el("button", "toggle-pill", "自动收起");
       this.pinDefaultBtn.setAttribute("aria-pressed", "false");
       pinLine.append(this.pinDefaultBtn);
 
       const opacityLine = el("div", "range-line");
       const opacityHead = el("div", "range-head");
-      opacityHead.append(el("span", "", "抽屉背景不透明度"));
+      opacityHead.append(el("span", "", "背景不透明度"));
       this.opacityValueEl = el("span", "range-val", "94%");
       opacityHead.append(this.opacityValueEl);
       this.opacityInput = el("input", "range-input");
@@ -349,18 +349,18 @@
       this.opacityInput.max = "100";
       this.opacityInput.step = "1";
       this.opacityInput.value = "94";
-      this.opacityInput.setAttribute("aria-label", "抽屉背景不透明度");
+      this.opacityInput.setAttribute("aria-label", "背景不透明度");
       opacityLine.append(opacityHead, this.opacityInput);
 
-      const modeDesc = el("p", "", "常规网页采用零重排浮层抽屉；chrome:// 与扩展商店自动回退原生侧栏并实时同步。");
+      const modeDesc = el("p", "", "普通网页悬浮显示；浏览器设置页等无法悬浮的页面会自动改用 Chrome 原生侧栏。");
       const surfaceActionRow = el("div", "setting-row");
       if (this.surface === "drawer") {
         this.openSidePanelBtn = el("button", "text-button");
-        this.openSidePanelBtn.append("打开原生侧栏 ", createIcon("arrow"));
+        this.openSidePanelBtn.append("改用 Chrome 原生侧栏 ", createIcon("arrow"));
         surfaceActionRow.append(this.openSidePanelBtn);
       } else {
         this.appearanceBtn = el("button", "text-button");
-        this.appearanceBtn.append("将原生侧栏移到左侧 ", createIcon("arrow"));
+        this.appearanceBtn.append("把原生侧栏移到左边 ", createIcon("arrow"));
         surfaceActionRow.append(this.appearanceBtn);
       }
       sDrawer.append(hDrawer, modeSeg, hoverLine, pinLine, opacityLine, modeDesc, surfaceActionRow);
@@ -370,33 +370,33 @@
       const hClean = el("h2");
       hClean.append(createIcon("clock"), "自动清理");
       const rowHours = el("div", "setting-row");
-      const hoursLabel = el("span", "", "闲置时间（小时）");
+      const hoursLabel = el("span", "", "多久未看自动归档（小时）");
       this.hoursInput = el("input", "hours-input");
       this.hoursInput.type = "number";
       this.hoursInput.min = "1";
       this.hoursInput.max = "720";
       this.hoursInput.step = "any";
       this.hoursInput.value = "12";
-      this.hoursInput.setAttribute("aria-label", "闲置时间（小时）");
+      this.hoursInput.setAttribute("aria-label", "多久未看自动归档（小时）");
       this.saveHoursBtn = el("button", "soft-button", "保存");
       rowHours.append(hoursLabel, this.hoursInput, this.saveHoursBtn);
-      const cleanDesc = el("p", "", "先保存本地归档，再关闭标签。保护当前、固定、发声和加载中的标签。");
+      const cleanDesc = el("p", "", "只清理未固定的普通标签，关闭前会先存到「归档」；当前页、固定页、播音和加载中的标签不会关。");
       const rowCleanActs = el("div", "setting-row");
       this.toggleCleanupBtn = el("button", "text-button", "开启自动清理");
-      this.sweepBtn = el("button", "text-button", "检查一次");
+      this.sweepBtn = el("button", "text-button", "立即检查一次");
       rowCleanActs.append(this.toggleCleanupBtn, this.sweepBtn);
       sClean.append(hClean, rowHours, cleanDesc, rowCleanActs);
 
       // Section 3: Backup Import / Export
       const sBackup = el("section", "setting");
       const hBackup = el("h2");
-      hBackup.append(createIcon("database"), "本地备份与恢复");
-      const backupDesc = el("p", "", "导出或导入 Favorites、固定文件夹、休眠固定页、别名、归档与设置（兼容 1.2 / 1.3 / 1.4）。");
+      hBackup.append(createIcon("database"), "备份与恢复");
+      const backupDesc = el("p", "", "导出或恢复置顶图标、文件夹、标签改名、归档记录和各项设置。");
       const rowBackup = el("div", "setting-row");
       this.exportBtn = el("button", "soft-button");
-      this.exportBtn.append("导出 JSON");
+      this.exportBtn.append("导出备份");
       this.importBtn = el("button", "soft-button");
-      this.importBtn.append("导入 JSON");
+      this.importBtn.append("导入备份");
       this.importFileInput = el("input");
       this.importFileInput.type = "file";
       this.importFileInput.accept = "application/json,.json";
@@ -409,21 +409,21 @@
       const hKeys = el("h2");
       hKeys.append(createIcon("keys"), "快捷键");
       const kPalette = el("div", "key-line");
-      kPalette.append("快捷命令条", el("kbd", "", mac ? "⌘K" : "Ctrl+K"));
+      kPalette.append("快速搜索 / 命令", el("kbd", "", mac ? "⌘K" : "Ctrl+K"));
       const kDrawer = el("div", "key-line");
       this.drawerShortcutEl = el("kbd", "", mac ? "⌥S" : "Alt+S");
-      kDrawer.append("展开 / 收起抽屉", this.drawerShortcutEl);
+      kDrawer.append("展开 / 收起侧栏", this.drawerShortcutEl);
       const kSearch = el("div", "key-line");
-      kSearch.append("搜索标签", el("kbd", "", "/"));
+      kSearch.append("侧栏内搜索", el("kbd", "", "/"));
       const kRename = el("div", "key-line");
-      kRename.append("行内改名", el("kbd", "", "F2"));
+      kRename.append("重命名标签", el("kbd", "", "F2"));
       const kLocalPin = el("div", "key-line");
-      kLocalPin.append("侧栏固定", el("kbd", "", mac ? "⌘D / P" : "Ctrl+D / P"));
+      kLocalPin.append("固定当前标签", el("kbd", "", mac ? "⌘D / P" : "Ctrl+D / P"));
       const kGlobalPin = el("div", "key-line");
       this.pinShortcutEl = el("kbd", "", mac ? "⌘⇧Y" : "Ctrl+Shift+Y");
-      kGlobalPin.append("全局固定", this.pinShortcutEl);
+      kGlobalPin.append("全局固定标签", this.pinShortcutEl);
       this.shortcutsBtn = el("button", "text-button");
-      this.shortcutsBtn.append("调整全局快捷键 ", createIcon("arrow"));
+      this.shortcutsBtn.append("去 Chrome 修改快捷键 ", createIcon("arrow"));
       sKeys.append(hKeys, kPalette, kDrawer, kSearch, kRename, kLocalPin, kGlobalPin, this.shortcutsBtn);
 
       settingsDialog.append(heading, sDrawer, sClean, sBackup, sKeys);
@@ -615,16 +615,16 @@
       commands.push({
         group: "快捷命令",
         id: "cmd-toggle-mode",
-        title: isRail ? "切换缩起形态：4px 隐形左缘" : "切换缩起形态：48px 图标窄轨",
-        sub: "在 4px 隐形左缘与 48px 图标窄轨间切换",
+        title: isRail ? "收起样式改为：收起后隐藏" : "收起样式改为：保留图标条",
+        sub: "切换侧栏收起后是完全隐藏还是保留图标条",
         icon: isRail ? "edge" : "rail",
         badge: "命令",
-        keywords: "mode edge rail 4px 48px 窄轨 左缘 形态 缩起",
+        keywords: "mode edge rail 4px 48px 窄轨 左缘 形态 缩起 隐藏 图标条",
         boost: 12,
         run: () => this.run(async () => {
           const nextMode = isRail ? "edge" : "rail";
           await this.send("settings", { drawerMode: nextMode });
-          return nextMode === "rail" ? "已切换为 48px 图标窄轨" : "已切换为 4px 隐形左缘";
+          return nextMode === "rail" ? "收起时已改为保留图标条" : "收起时已改为隐藏到左边";
         })
       });
 
@@ -1057,7 +1057,7 @@
       this.hoverPeekBtn.setAttribute("aria-pressed", String(settings.hoverPeek));
       this.hoverPeekBtn.textContent = settings.hoverPeek ? "已开启" : "已关闭";
       this.pinDefaultBtn.setAttribute("aria-pressed", String(settings.drawerPinned));
-      this.pinDefaultBtn.textContent = settings.drawerPinned ? "已固定" : "未固定";
+      this.pinDefaultBtn.textContent = settings.drawerPinned ? "已固定" : "自动收起";
 
       const opacity = Number.isFinite(Number(settings.drawerOpacity)) ? Math.round(Number(settings.drawerOpacity)) : 94;
       this.applyOpacityPreview(opacity);
@@ -1065,12 +1065,12 @@
 
       if (this.pinDrawerBtn) {
         this.pinDrawerBtn.setAttribute("aria-pressed", String(settings.drawerPinned));
-        this.pinDrawerBtn.title = settings.drawerPinned ? "取消固定展开（移开自动收起）" : "固定展开抽屉";
+        this.pinDrawerBtn.title = settings.drawerPinned ? "当前已固定展开（点此改为移开自动收起）" : "当前移开自动收起（点此固定展开）";
         this.pinDrawerBtn.replaceChildren(createIcon(settings.drawerPinned ? "dockFilled" : "dock"));
       }
       if (this.modeQuickBtn) {
         const isRail = settings.drawerMode === "rail";
-        this.modeQuickBtn.title = isRail ? "当前：48px 图标窄轨（点击切回 4px 隐形左缘）" : "当前：4px 隐形左缘（点击切换 48px 图标窄轨）";
+        this.modeQuickBtn.title = isRail ? "收起时保留图标条（点此改为收起后隐藏）" : "收起后隐藏到左边（点此改为保留图标条）";
         this.modeQuickBtn.setAttribute("aria-pressed", String(isRail));
         this.modeQuickBtn.replaceChildren(createIcon(isRail ? "rail" : "edge"));
       }
@@ -1081,7 +1081,7 @@
       }
 
       this.drawerShortcutEl.textContent = shortcuts?.toggleDrawer || (mac ? "⌥S" : "Alt+S");
-      this.pinShortcutEl.textContent = shortcuts?.togglePin || shortcut || "未分配";
+      this.pinShortcutEl.textContent = shortcuts?.togglePin || shortcut || "未设置";
       this.versionEl.textContent = `v${version || "1.4.1"}`;
     }
 
@@ -2566,7 +2566,7 @@
           const nextMode = this.model.settings.drawerMode === "rail" ? "edge" : "rail";
           this.run(async () => {
             await this.send("settings", { drawerMode: nextMode });
-            return nextMode === "rail" ? "已切换为 48px 图标窄轨" : "已切换为 4px 隐形左缘";
+            return nextMode === "rail" ? "收起时已改为保留图标条" : "收起时已改为隐藏到左边";
           });
         });
       }
@@ -2609,11 +2609,11 @@
 
       this.modeEdgeBtn.addEventListener("click", () => this.run(async () => {
         await this.send("settings", { drawerMode: "edge" });
-        return "已切换为 4px 隐形左缘触发带";
+        return "收起时已改为隐藏到左边";
       }));
       this.modeRailBtn.addEventListener("click", () => this.run(async () => {
         await this.send("settings", { drawerMode: "rail" });
-        return "已切换为 48px 图标窄轨";
+        return "收起时已改为保留图标条";
       }));
       this.hoverPeekBtn.addEventListener("click", () => {
         if (!this.model) return;

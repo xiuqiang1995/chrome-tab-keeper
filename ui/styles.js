@@ -836,6 +836,8 @@
   background: var(--line);
   color: var(--muted);
   font-weight: 550;
+  white-space: nowrap;
+  flex: none;
 }
 .toggle-pill[aria-pressed="true"] {
   background: var(--mark-soft);
