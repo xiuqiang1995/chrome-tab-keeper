@@ -369,6 +369,9 @@
       paletteContainer: shadow,
       onRequestCollapse: () => closeDrawer(true),
       onRequestExpand: () => openDrawer(),
+      onOpacityPreview: opacity => {
+        host.style.setProperty("--tk-bg-opacity", String(opacity / 100));
+      },
       onStateChange: data => {
         currentModel = data;
         const settings = data.settings || {};
@@ -377,6 +380,8 @@
         hoverPeek = settings.hoverPeek !== false;
         const width = Number(settings.drawerWidth) || 300;
         overlay.style.setProperty("--tk-width", `${width}px`);
+        const opacity = Number.isFinite(Number(settings.drawerOpacity)) ? Number(settings.drawerOpacity) : 94;
+        host.style.setProperty("--tk-bg-opacity", String(Math.max(30, Math.min(100, opacity)) / 100));
         renderRail(data);
         syncVisualState();
       }

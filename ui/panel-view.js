@@ -101,7 +101,7 @@
   }
 
   class TabKeeperView {
-    constructor({ container, surface = "sidepanel", transport, paletteContainer = null, onRequestCollapse, onRequestExpand, onStateChange }) {
+    constructor({ container, surface = "sidepanel", transport, paletteContainer = null, onRequestCollapse, onRequestExpand, onStateChange, onOpacityPreview }) {
       this.container = container;
       this.surface = surface;
       this.transport = transport;
@@ -109,6 +109,7 @@
       this.onRequestCollapse = onRequestCollapse;
       this.onRequestExpand = onRequestExpand;
       this.onStateChange = onStateChange;
+      this.onOpacityPreview = onOpacityPreview;
 
       this.model = null;
       this.view = "open";
@@ -337,6 +338,20 @@
       this.pinDefaultBtn.setAttribute("aria-pressed", "false");
       pinLine.append(this.pinDefaultBtn);
 
+      const opacityLine = el("div", "range-line");
+      const opacityHead = el("div", "range-head");
+      opacityHead.append(el("span", "", "抽屉背景不透明度"));
+      this.opacityValueEl = el("span", "range-val", "94%");
+      opacityHead.append(this.opacityValueEl);
+      this.opacityInput = el("input", "range-input");
+      this.opacityInput.type = "range";
+      this.opacityInput.min = "30";
+      this.opacityInput.max = "100";
+      this.opacityInput.step = "1";
+      this.opacityInput.value = "94";
+      this.opacityInput.setAttribute("aria-label", "抽屉背景不透明度");
+      opacityLine.append(opacityHead, this.opacityInput);
+
       const modeDesc = el("p", "", "常规网页采用零重排浮层抽屉；chrome:// 与扩展商店自动回退原生侧栏并实时同步。");
       const surfaceActionRow = el("div", "setting-row");
       if (this.surface === "drawer") {
@@ -348,7 +363,7 @@
         this.appearanceBtn.append("将原生侧栏移到左侧 ", createIcon("arrow"));
         surfaceActionRow.append(this.appearanceBtn);
       }
-      sDrawer.append(hDrawer, modeSeg, hoverLine, pinLine, modeDesc, surfaceActionRow);
+      sDrawer.append(hDrawer, modeSeg, hoverLine, pinLine, opacityLine, modeDesc, surfaceActionRow);
 
       // Section 2: Auto-cleanup
       const sClean = el("section", "setting");
@@ -1014,6 +1029,13 @@
       this.applyModel(data);
     }
 
+    applyOpacityPreview(percent) {
+      const clamped = Math.max(30, Math.min(100, Math.round(Number(percent) || 94)));
+      this.shell.style.setProperty("--tk-bg-opacity", String(clamped / 100));
+      this.onOpacityPreview?.(clamped);
+      if (this.opacityValueEl) this.opacityValueEl.textContent = `${clamped}%`;
+    }
+
     updateControls() {
       if (!this.model) return;
       const { settings, archives, shortcuts, shortcut, version, tabs } = this.model;
@@ -1036,6 +1058,10 @@
       this.hoverPeekBtn.textContent = settings.hoverPeek ? "已开启" : "已关闭";
       this.pinDefaultBtn.setAttribute("aria-pressed", String(settings.drawerPinned));
       this.pinDefaultBtn.textContent = settings.drawerPinned ? "已固定" : "未固定";
+
+      const opacity = Number.isFinite(Number(settings.drawerOpacity)) ? Math.round(Number(settings.drawerOpacity)) : 94;
+      this.applyOpacityPreview(opacity);
+      if (this.activeElement !== this.opacityInput) this.opacityInput.value = String(opacity);
 
       if (this.pinDrawerBtn) {
         this.pinDrawerBtn.setAttribute("aria-pressed", String(settings.drawerPinned));
@@ -2596,6 +2622,14 @@
       this.pinDefaultBtn.addEventListener("click", () => {
         if (!this.model) return;
         this.run(() => this.send("settings", { drawerPinned: !this.model.settings.drawerPinned }));
+      });
+      this.opacityInput.addEventListener("input", () => {
+        this.applyOpacityPreview(this.opacityInput.value);
+      });
+      this.opacityInput.addEventListener("change", () => {
+        const nextOpacity = Math.round(Number(this.opacityInput.value));
+        this.applyOpacityPreview(nextOpacity);
+        this.run(() => this.send("settings", { drawerOpacity: nextOpacity }));
       });
 
       if (this.openSidePanelBtn) {

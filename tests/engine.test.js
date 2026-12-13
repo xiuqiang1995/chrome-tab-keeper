@@ -431,7 +431,7 @@ test("1.4.0 双模抽屉设置持久化与边界校验", async () => {
   const keeper = env.newKeeper();
   await keeper.init();
 
-  await keeper.settings({ drawerMode: "rail", drawerPinned: true, hoverPeek: false, drawerWidth: 340 });
+  await keeper.settings({ drawerMode: "rail", drawerPinned: true, hoverPeek: false, drawerWidth: 340, drawerOpacity: 78 });
   const reloaded = env.newKeeper();
   await reloaded.init();
   const { settings } = await reloaded.model();
@@ -439,10 +439,13 @@ test("1.4.0 双模抽屉设置持久化与边界校验", async () => {
   assert.equal(settings.drawerPinned, true);
   assert.equal(settings.hoverPeek, false);
   assert.equal(settings.drawerWidth, 340);
+  assert.equal(settings.drawerOpacity, 78);
   assert.equal(settings.enabled, false);
 
   await assert.rejects(() => keeper.settings({ drawerMode: "invalid" }), /收起形态/);
   await assert.rejects(() => keeper.settings({ drawerWidth: 100 }), /抽屉宽度/);
+  await assert.rejects(() => keeper.settings({ drawerOpacity: 10 }), /抽屉不透明度/);
+  await assert.rejects(() => keeper.settings({ drawerOpacity: 120 }), /抽屉不透明度/);
 });
 
 test("数据导入导出：导出完整快照、兼容导入并合并归档/文件夹/别名且安全重置自动清理计时", async () => {
@@ -452,7 +455,7 @@ test("数据导入导出：导出完整快照、兼容导入并合并归档/文�
 
   await keeper.rename(1, "文档首页");
   const folder = await keeper.createFolder({ name: "常用工具", tabId: 1 });
-  await keeper.settings({ drawerMode: "rail", drawerPinned: true });
+  await keeper.settings({ drawerMode: "rail", drawerPinned: true, drawerOpacity: 82 });
   await keeper.clear([{ id: 3, url: "https://example.test/2" }]);
 
   const backup = keeper.exportData();
@@ -474,6 +477,7 @@ test("数据导入导出：导出完整快照、兼容导入并合并归档/文�
 
   const model2 = await keeper2.model();
   assert.equal(model2.settings.drawerMode, "rail");
+  assert.equal(model2.settings.drawerOpacity, 82);
   assert.equal(model2.settings.enabled, true);
   assert.equal(model2.tabs.find(t => t.id === 1).alias, "文档首页");
   assert.equal(model2.tabs.find(t => t.id === 1).folderId, folder.id);

@@ -10,6 +10,9 @@ export const DRAWER_MODES = ["edge", "rail"];
 export const DEFAULT_DRAWER_WIDTH = 300;
 export const MIN_DRAWER_WIDTH = 260;
 export const MAX_DRAWER_WIDTH = 420;
+export const DEFAULT_DRAWER_OPACITY = 94;
+export const MIN_DRAWER_OPACITY = 30;
+export const MAX_DRAWER_OPACITY = 100;
 export const BACKUP_SCHEMA = "chrome-tab-keeper-backup";
 
 export function defaultSettings() {
@@ -19,7 +22,8 @@ export function defaultSettings() {
     drawerMode: "edge",
     drawerPinned: false,
     hoverPeek: true,
-    drawerWidth: DEFAULT_DRAWER_WIDTH
+    drawerWidth: DEFAULT_DRAWER_WIDTH,
+    drawerOpacity: DEFAULT_DRAWER_OPACITY
   };
 }
 
@@ -106,6 +110,14 @@ export function safeDrawerWidth(value) {
     throw new Error(`抽屉宽度需要在 ${MIN_DRAWER_WIDTH}–${MAX_DRAWER_WIDTH}px 之间。`);
   }
   return width;
+}
+
+export function safeDrawerOpacity(value) {
+  const opacity = Math.round(Number(value));
+  if (!Number.isFinite(opacity) || opacity < MIN_DRAWER_OPACITY || opacity > MAX_DRAWER_OPACITY) {
+    throw new Error(`抽屉不透明度需要在 ${MIN_DRAWER_OPACITY}%–${MAX_DRAWER_OPACITY}% 之间。`);
+  }
+  return opacity;
 }
 
 export function safeFolderName(value) {
@@ -237,7 +249,10 @@ export function migrateState(raw) {
     hoverPeek: typeof rawSettings.hoverPeek === "boolean" ? rawSettings.hoverPeek : base.settings.hoverPeek,
     drawerWidth: Number.isFinite(Number(rawSettings.drawerWidth)) && Number(rawSettings.drawerWidth) >= MIN_DRAWER_WIDTH && Number(rawSettings.drawerWidth) <= MAX_DRAWER_WIDTH
       ? Math.round(Number(rawSettings.drawerWidth))
-      : DEFAULT_DRAWER_WIDTH
+      : DEFAULT_DRAWER_WIDTH,
+    drawerOpacity: Number.isFinite(Number(rawSettings.drawerOpacity)) && Number(rawSettings.drawerOpacity) >= MIN_DRAWER_OPACITY && Number(rawSettings.drawerOpacity) <= MAX_DRAWER_OPACITY
+      ? Math.round(Number(rawSettings.drawerOpacity))
+      : DEFAULT_DRAWER_OPACITY
   };
 
   const favorites = normalizeFavorites(raw.favorites);
@@ -288,6 +303,7 @@ export function validateBackupPayload(payload) {
   if (typeof settings.drawerPinned === "boolean") normalizedSettings.drawerPinned = settings.drawerPinned;
   if (typeof settings.hoverPeek === "boolean") normalizedSettings.hoverPeek = settings.hoverPeek;
   if (settings.drawerWidth !== undefined) normalizedSettings.drawerWidth = safeDrawerWidth(settings.drawerWidth);
+  if (settings.drawerOpacity !== undefined) normalizedSettings.drawerOpacity = safeDrawerOpacity(settings.drawerOpacity);
 
   const aliases = {};
   if (payload.aliases && typeof payload.aliases === "object") {

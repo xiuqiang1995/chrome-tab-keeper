@@ -11,6 +11,7 @@ import {
   migrateState,
   protectedReason,
   safeDrawerMode,
+  safeDrawerOpacity,
   safeDrawerWidth,
   safeFolderName,
   safeHours,
@@ -1250,6 +1251,7 @@ export class Keeper {
       next.hoverPeek = patch.hoverPeek;
     }
     if (patch.drawerWidth !== undefined) next.drawerWidth = safeDrawerWidth(patch.drawerWidth);
+    if (patch.drawerOpacity !== undefined) next.drawerOpacity = safeDrawerOpacity(patch.drawerOpacity);
 
     this.state.settings = next;
     await this.save();

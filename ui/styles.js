@@ -5,9 +5,12 @@
   --tk-font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
   --top: #eceaf0;
   --bottom: #f0ede8;
-  --top-alpha: rgba(236, 234, 240, 0.94);
-  --bottom-alpha: rgba(240, 237, 232, 0.94);
-  --rail-bg: rgba(238, 236, 241, 0.92);
+  --top-rgb: 236, 234, 240;
+  --bottom-rgb: 240, 237, 232;
+  --rail-rgb: 238, 236, 241;
+  --top-alpha: rgba(var(--top-rgb), var(--tk-bg-opacity, 0.94));
+  --bottom-alpha: rgba(var(--bottom-rgb), var(--tk-bg-opacity, 0.94));
+  --rail-bg: rgba(var(--rail-rgb), var(--tk-bg-opacity, 0.92));
   --ink: #302e37;
   --muted: #676570;
   --faint: #75727d;
@@ -27,9 +30,12 @@
   :host, :root {
     --top: #292833;
     --bottom: #27272a;
-    --top-alpha: rgba(41, 40, 51, 0.95);
-    --bottom-alpha: rgba(39, 39, 42, 0.95);
-    --rail-bg: rgba(38, 37, 46, 0.92);
+    --top-rgb: 41, 40, 51;
+    --bottom-rgb: 39, 39, 42;
+    --rail-rgb: 38, 37, 46;
+    --top-alpha: rgba(var(--top-rgb), var(--tk-bg-opacity, 0.95));
+    --bottom-alpha: rgba(var(--bottom-rgb), var(--tk-bg-opacity, 0.95));
+    --rail-bg: rgba(var(--rail-rgb), var(--tk-bg-opacity, 0.92));
     --ink: #eeeaf0;
     --muted: #bbb6c2;
     --faint: #a29ca9;
@@ -72,7 +78,11 @@
 }
 
 .tk-shell[data-surface="drawer"] {
-  background: linear-gradient(155deg, var(--top-alpha), var(--bottom-alpha) 94%);
+  background: linear-gradient(
+    155deg,
+    rgba(var(--top-rgb), var(--tk-bg-opacity, 0.94)),
+    rgba(var(--bottom-rgb), var(--tk-bg-opacity, 0.94)) 94%
+  );
   backdrop-filter: blur(18px) saturate(1.25);
   -webkit-backdrop-filter: blur(18px) saturate(1.25);
   border-right: 1px solid var(--line);
@@ -98,16 +108,15 @@
   margin: 0;
 }
 
-.tk-shell button,
-.tk-palette-backdrop button {
+:where(.tk-shell button, .tk-palette-backdrop button) {
   border: none;
   background: transparent;
   border-radius: 7px;
   cursor: pointer;
   padding: 0;
 }
-.tk-shell button:hover { background-color: var(--hover); }
-.tk-shell button:active { filter: brightness(.95); }
+:where(.tk-shell button):hover { background-color: var(--hover); }
+:where(.tk-shell button):active { filter: brightness(.95); }
 .tk-shell button:focus-visible,
 .tk-shell input:focus-visible,
 .tk-palette-backdrop button:focus-visible,
@@ -129,7 +138,7 @@
 }
 
 .tk-header {
-  padding: 8px 10px 5px;
+  padding: 10px 12px 6px;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -189,7 +198,7 @@
 }
 
 .tk-fallback-banner {
-  margin: 2px 10px 4px;
+  margin: 2px 12px 4px;
   padding: 5px 8px;
   border-radius: 7px;
   background: var(--mark-soft);
@@ -205,7 +214,7 @@
 /* ================= FAVORITES 4-COL STICKY GRID ================= */
 .tk-favs {
   flex: none;
-  padding: 5px 10px 9px;
+  padding: 6px 12px 10px;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 7px;
@@ -213,7 +222,7 @@
 }
 .tk-favs.drop-hint {
   grid-template-columns: 1fr;
-  padding: 6px 10px 8px;
+  padding: 6px 12px 8px;
 }
 .tk-favs.drag-over-zone {
   background: var(--mark-soft);
@@ -327,13 +336,13 @@
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--line) transparent;
-  padding: 2px 8px 10px;
+  padding: 4px 12px 12px;
 }
 
 .zone { padding: 4px 0 9px; }
 .zone + .zone { border-top: 1px solid var(--line); padding-top: 6px; }
 .section-heading, .window-heading { display: flex; align-items: center; gap: 6px; }
-.section-heading { height: 27px; padding: 0 7px; color: var(--muted); }
+.section-heading { height: 28px; padding: 0 10px; color: var(--muted); }
 .section-heading > svg { width: 13px; height: 13px; color: var(--faint); }
 .section-heading h2 { margin: 0; font-size: 11.5px; line-height: 1; font-weight: 650; letter-spacing: .18px; }
 .count { font-size: 10px; color: var(--faint); font-variant-numeric: tabular-nums; }
@@ -353,7 +362,7 @@
 .section-action:hover { color: var(--ink); }
 
 .window-heading {
-  padding: 2px 7px;
+  padding: 2px 10px;
   height: 25px;
   width: 100%;
   text-align: left;
@@ -365,14 +374,14 @@
 
 .folder-block {
   margin: 1px 0 3px;
-  border-radius: 9px;
+  border-radius: 10px;
 }
 .folder-row {
   display: flex;
-  height: 32px;
+  height: 34px;
   align-items: center;
   position: relative;
-  border-radius: 8px;
+  border-radius: 10px;
   min-width: 0;
 }
 .folder-row:hover, .folder-row:focus-within, .folder-row.menu-open { background: var(--hover); }
@@ -383,12 +392,12 @@
 .folder-toggle {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
   flex: 1;
-  height: 32px;
+  height: 34px;
   text-align: left;
-  padding: 0 7px;
+  padding: 0 10px;
 }
 .folder-toggle:hover { background: transparent; }
 .folder-chevron {
@@ -423,14 +432,14 @@
 .folder-row.editing .row-actions { display: none; }
 
 .folder-children {
-  margin-left: 12px;
-  padding-left: 7px;
+  margin-left: 16px;
+  padding-left: 8px;
   border-left: 1px solid var(--line);
 }
 .folder-empty {
   height: 26px;
   line-height: 26px;
-  padding: 0 8px;
+  padding: 0 10px;
   font-size: 11px;
   color: var(--faint);
   border-radius: 6px;
@@ -443,18 +452,18 @@
 
 .row {
   display: flex;
-  height: 32px;
+  height: 34px;
   align-items: center;
   position: relative;
-  border-radius: 8px;
+  border-radius: 10px;
   min-width: 0;
-  margin-bottom: 1px;
+  margin-bottom: 2px;
   transition: background-color 120ms ease, opacity 140ms ease;
 }
 .row:hover, .row:focus-within, .row.menu-open { background: var(--hover); }
 .row.active {
   background: var(--active);
-  box-shadow: 0 1px 3px var(--shadow), inset 0 0 0 .5px var(--line);
+  box-shadow: 0 2px 8px var(--shadow), inset 0 0 0 .5px var(--line);
 }
 .row.sleeping {
   opacity: 0.56;
@@ -465,12 +474,12 @@
 .row-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
   flex: 1;
-  height: 32px;
+  height: 34px;
   text-align: left;
-  padding: 0 8px;
+  padding: 0 10px;
 }
 .row-title:hover { background: transparent; }
 .title-text {
@@ -586,8 +595,8 @@
 .drag-before::before { top: -1px; }
 .drag-after::after, .drop-end::after { bottom: -1px; }
 
-.empty { margin: 2px 7px 4px; padding: 6px 0; color: var(--muted); font-size: 12px; }
-.archive-date { margin: 6px 8px 4px; font-size: 10.5px; color: var(--faint); font-weight: 500; }
+.empty { margin: 2px 10px 4px; padding: 6px 0; color: var(--muted); font-size: 12px; }
+.archive-date { margin: 6px 10px 4px; font-size: 10.5px; color: var(--faint); font-weight: 500; }
 .empty-view { margin: 16vh auto 0; text-align: center; color: var(--muted); font-size: 12px; }
 .empty-view svg { display: block; margin: 0 auto 10px; width: 24px; height: 24px; }
 
@@ -597,7 +606,7 @@
   flex: none;
   gap: 3px;
   height: 34px;
-  padding: 0 8px;
+  padding: 0 12px;
   border-top: 1px solid var(--line);
 }
 .tk-footer button {
@@ -831,6 +840,31 @@
 .toggle-pill[aria-pressed="true"] {
   background: var(--mark-soft);
   color: var(--mark);
+}
+
+.range-line {
+  margin-top: 9px;
+  font-size: 12px;
+}
+.range-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.range-val {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mark);
+  font-variant-numeric: tabular-nums;
+}
+.range-input {
+  width: 100%;
+  height: 18px;
+  accent-color: var(--mark);
+  cursor: pointer;
+  margin: 0;
 }
 
 .hours-input {
@@ -1119,7 +1153,7 @@
   align-items: center;
   padding: 8px 0;
   gap: 5px;
-  background: var(--rail-bg);
+  background: rgba(var(--rail-rgb), var(--tk-bg-opacity, 0.92));
   backdrop-filter: blur(16px) saturate(1.2);
   -webkit-backdrop-filter: blur(16px) saturate(1.2);
   border-right: 1px solid var(--line);
@@ -1127,7 +1161,7 @@
   font: var(--tk-font);
   color: var(--ink);
   transform: translate3d(0, 0, 0);
-  will-change: transform, opacity;
+  will-change: transform;
   transition: transform 200ms cubic-bezier(.22, 1, .36, 1), opacity 150ms ease;
 }
 .tk-rail[data-hidden="true"] {
@@ -1232,7 +1266,7 @@
   pointer-events: none;
   transform: translate3d(calc(-100% - 20px), 0, 0);
   opacity: 0;
-  will-change: transform, opacity;
+  will-change: transform;
   transition: transform 220ms cubic-bezier(.22, 1, .36, 1), opacity 160ms ease;
 }
 .tk-drawer-overlay[data-open="true"] {
