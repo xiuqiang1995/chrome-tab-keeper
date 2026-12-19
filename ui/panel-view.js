@@ -352,18 +352,25 @@
       this.opacityInput.setAttribute("aria-label", "背景不透明度");
       opacityLine.append(opacityHead, this.opacityInput);
 
-      const modeDesc = el("p", "", "普通网页悬浮显示；浏览器设置页等无法悬浮的页面会自动改用 Chrome 原生侧栏。");
+      const modeDesc = el(
+        "p",
+        "",
+        this.surface === "drawer"
+          ? "普通网页悬浮显示；浏览器设置页等无法悬浮的页面会自动改用 Chrome 原生侧栏。"
+          : "当前使用 Chrome 原生侧栏，不会遮挡网页内容；宽度与收起由浏览器控制。"
+      );
       const surfaceActionRow = el("div", "setting-row");
       if (this.surface === "drawer") {
         this.openSidePanelBtn = el("button", "text-button");
         this.openSidePanelBtn.append("改用 Chrome 原生侧栏 ", createIcon("arrow"));
         surfaceActionRow.append(this.openSidePanelBtn);
+        sDrawer.append(hDrawer, modeSeg, hoverLine, pinLine, opacityLine, modeDesc, surfaceActionRow);
       } else {
         this.appearanceBtn = el("button", "text-button");
         this.appearanceBtn.append("把原生侧栏移到左边 ", createIcon("arrow"));
         surfaceActionRow.append(this.appearanceBtn);
+        sDrawer.append(hDrawer, modeDesc, surfaceActionRow);
       }
-      sDrawer.append(hDrawer, modeSeg, hoverLine, pinLine, opacityLine, modeDesc, surfaceActionRow);
 
       // Section 2: Auto-cleanup
       const sClean = el("section", "setting");
@@ -612,37 +619,39 @@
       }
 
       const isRail = model.settings?.drawerMode === "rail";
-      commands.push({
-        group: "快捷命令",
-        id: "cmd-toggle-mode",
-        title: isRail ? "收起样式改为：收起后隐藏" : "收起样式改为：保留图标条",
-        sub: "切换侧栏收起后是完全隐藏还是保留图标条",
-        icon: isRail ? "edge" : "rail",
-        badge: "命令",
-        keywords: "mode edge rail 4px 48px 窄轨 左缘 形态 缩起 隐藏 图标条",
-        boost: 12,
-        run: () => this.run(async () => {
-          const nextMode = isRail ? "edge" : "rail";
-          await this.send("settings", { drawerMode: nextMode });
-          return nextMode === "rail" ? "收起时已改为保留图标条" : "收起时已改为隐藏到左边";
-        })
-      });
+      if (this.surface === "drawer") {
+        commands.push({
+          group: "快捷命令",
+          id: "cmd-toggle-mode",
+          title: isRail ? "收起样式改为：收起后隐藏" : "收起样式改为：保留图标条",
+          sub: "切换侧栏收起后是完全隐藏还是保留图标条",
+          icon: isRail ? "edge" : "rail",
+          badge: "命令",
+          keywords: "mode edge rail 4px 48px 窄轨 左缘 形态 缩起 隐藏 图标条",
+          boost: 12,
+          run: () => this.run(async () => {
+            const nextMode = isRail ? "edge" : "rail";
+            await this.send("settings", { drawerMode: nextMode });
+            return nextMode === "rail" ? "收起时已改为保留图标条" : "收起时已改为隐藏到左边";
+          })
+        });
 
-      const isPinnedDrawer = Boolean(model.settings?.drawerPinned);
-      commands.push({
-        group: "快捷命令",
-        id: "cmd-pin-drawer",
-        title: isPinnedDrawer ? "取消固定展开抽屉（移开自动收起）" : "固定展开左侧抽屉",
-        sub: "切换抽屉常驻或自动收起",
-        icon: isPinnedDrawer ? "dock" : "dockFilled",
-        badge: "命令",
-        keywords: "dock pin drawer 固定 展开 收起 抽屉",
-        boost: 10,
-        run: () => this.run(async () => {
-          await this.send("settings", { drawerPinned: !isPinnedDrawer });
-          return !isPinnedDrawer ? "已固定展开抽屉" : "已取消固定，移开自动收起";
-        })
-      });
+        const isPinnedDrawer = Boolean(model.settings?.drawerPinned);
+        commands.push({
+          group: "快捷命令",
+          id: "cmd-pin-drawer",
+          title: isPinnedDrawer ? "取消固定展开抽屉（移开自动收起）" : "固定展开左侧抽屉",
+          sub: "切换抽屉常驻或自动收起",
+          icon: isPinnedDrawer ? "dock" : "dockFilled",
+          badge: "命令",
+          keywords: "dock pin drawer 固定 展开 收起 抽屉",
+          boost: 10,
+          run: () => this.run(async () => {
+            await this.send("settings", { drawerPinned: !isPinnedDrawer });
+            return !isPinnedDrawer ? "已固定展开抽屉" : "已取消固定，移开自动收起";
+          })
+        });
+      }
 
       commands.push({
         group: "快捷命令",
