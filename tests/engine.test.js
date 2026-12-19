@@ -6,6 +6,8 @@ import {
   BACKUP_SCHEMA,
   EDGE_HIT_WIDTH,
   HOVER_PEEK_DELAY,
+  PINNED_GROUP_COLOR,
+  PINNED_GROUP_TITLE,
   SCHEMA_VERSION,
   STORAGE_KEY,
   UNDO_CLEAR_WINDOW_MS,
@@ -724,4 +726,156 @@ test("1.4.1 左缘热区常量与 Cmd+K 模糊搜索评分校验", () => {
   assert.ok(fuzzyScore("gh", "GitHub Dashboard") > 0);
   assert.ok(fuzzyScore("clear", "一键 Clear 清空当前窗口临时标签") > fuzzyScore("clr", "一键 Clear 清空当前窗口临时标签"));
   assert.equal(fuzzyScore("xyznotfound", "Design System Notes"), 0);
+});
+
+test("1.4.2 折叠标签组承载 Favorites + Pinned：自动迁移原生固定、切出自动折叠、防误清理与重启恢复", async () => {
+  const env = groupedFixture();
+  const groups = new Map();
+  let nextGroupId = 500;
+  for (const tab of env.tabs.values()) tab.groupId = -1;
+
+  env.api.tabs.group = async ({ tabIds, groupId, createProperties } = {}) => {
+    const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+    let gid = groupId;
+    if (gid == null || !groups.has(gid)) {
+      gid = nextGroupId++;
+      const first = env.tabs.get(ids[0]);
+      groups.set(gid, {
+        id: gid,
+        windowId: createProperties?.windowId ?? first?.windowId ?? 1,
+        title: "",
+        color: "grey",
+        collapsed: false
+      });
+    }
+    for (const id of ids) {
+      const t = env.tabs.get(id);
+      if (t) {
+        if (t.pinned) throw new Error("Pinned tabs cannot be grouped");
+        t.groupId = gid;
+      }
+    }
+    return gid;
+  };
+  env.api.tabs.ungroup = async (tabIds) => {
+    const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+    for (const id of ids) {
+      const t = env.tabs.get(id);
+      if (t) t.groupId = -1;
+    }
+  };
+  env.api.tabGroups = {
+    get: async gid => {
+      if (!groups.has(gid)) throw new Error("No group with id");
+      return structuredClone(groups.get(gid));
+    },
+    query: async (filter = {}) => [...groups.values()]
+      .filter(g => (filter.windowId === undefined || g.windowId === filter.windowId) && (filter.title === undefined || g.title === filter.title))
+      .map(g => structuredClone(g)),
+    update: async (gid, patch) => {
+      const g = groups.get(gid);
+      if (!g) throw new Error("No group with id");
+      Object.assign(g, patch);
+      return structuredClone(g);
+    },
+    move: async (gid, { windowId, index }) => {
+      const g = groups.get(gid);
+      if (!g) throw new Error("No group with id");
+      const targetWin = windowId ?? g.windowId;
+      g.windowId = targetWin;
+      const groupTabs = [...env.tabs.values()]
+        .filter(t => t.groupId === gid)
+        .sort((a, b) => a.index - b.index);
+      const others = [...env.tabs.values()]
+        .filter(t => t.windowId === targetWin && t.groupId !== gid)
+        .sort((a, b) => a.index - b.index);
+      others.splice(Math.max(0, Math.min(index, others.length)), 0, ...groupTabs);
+      others.forEach((t, pos) => {
+        t.windowId = targetWin;
+        t.index = pos;
+      });
+      return structuredClone(g);
+    }
+  };
+
+  // 初始：tab 1 和 tab 2 是原生 pinned，tab 4 是活跃普通标签
+  const keeper = env.newKeeper();
+  await keeper.init();
+
+  // 1) 初始化后原生 pinned 标签自动取消原生固定并收入折叠的「固定」标签组
+  assert.equal(env.tabs.get(1).pinned, false);
+  assert.equal(env.tabs.get(2).pinned, false);
+  assert.ok(env.tabs.get(1).groupId >= 500);
+  assert.equal(env.tabs.get(1).groupId, env.tabs.get(2).groupId);
+  const gid = env.tabs.get(1).groupId;
+  assert.equal(groups.get(gid).title, PINNED_GROUP_TITLE);
+  assert.equal(groups.get(gid).color, PINNED_GROUP_COLOR);
+  assert.equal(groups.get(gid).collapsed, true);
+
+  // 2) 加入 Favorites 与 Pinned 均进入同一个标签组，不设原生 pinned
+  const fav = await keeper.addFavorite({ tabId: 3 });
+  assert.equal(env.tabs.get(3).pinned, false);
+  assert.equal(env.tabs.get(3).groupId, gid);
+
+  const folder = await keeper.createFolder({ name: "AI 工具", tabId: 1 });
+  assert.equal(env.tabs.get(1).groupId, gid);
+
+  // 3) 切到组内标签后展开，再切回组外普通标签（tab 4）时自动折叠
+  groups.get(gid).collapsed = false;
+  env.tabs.get(4).active = false;
+  env.tabs.get(3).active = true;
+  await keeper.touch(3);
+  assert.equal(groups.get(gid).collapsed, false);
+
+  env.tabs.get(3).active = false;
+  env.tabs.get(4).active = true;
+  await keeper.touch(4);
+  assert.equal(groups.get(gid).collapsed, true);
+
+  // 4) 休眠再唤醒仍直接进入标签组且不设原生 pinned
+  await keeper.sleepFavorite({ favoriteId: fav.id });
+  assert.equal(env.tabs.has(3), false);
+  const wokenFav = await keeper.activateFavorite({ favoriteId: fav.id });
+  assert.equal(env.tabs.get(wokenFav.tabId).pinned, false);
+  assert.equal(env.tabs.get(wokenFav.tabId).groupId, gid);
+  env.tabs.get(wokenFav.tabId).active = false;
+  env.tabs.get(4).active = true;
+
+  // 5) 即使原生 pinned=false，sweep 绝不误关组内的 Favorites / Pinned
+  await keeper.settings({ hours: 12, enabled: true, confirmed: true });
+  env.advance(24 * HOUR);
+  let model = await keeper.model();
+  assert.equal(model.tabs.find(t => t.id === 1).pinned, true);
+  assert.equal(model.tabs.find(t => t.id === 1).protection, "已固定");
+  assert.equal(model.tabs.find(t => t.id === wokenFav.tabId).pinned, true);
+  assert.equal(model.tabs.find(t => t.id === wokenFav.tabId).protection, "已固定");
+
+  const swept = await keeper.sweep();
+  assert.equal(swept.closed, 1); // 仅关闭普通闲置 tab 6（tab 4 活跃、tab 5 发声）
+  assert.equal(env.tabs.has(1), true);
+  assert.equal(env.tabs.has(2), true);
+  assert.equal(env.tabs.has(wokenFav.tabId), true);
+
+  // 6) 取消固定会 ungroup 移出标签组
+  await keeper.removeFavorite({ favoriteId: fav.id, unpin: true });
+  assert.equal(env.tabs.get(wokenFav.tabId).groupId, -1);
+  assert.equal(env.tabs.get(wokenFav.tabId).pinned, false);
+
+  // 7) 跨浏览器重启（新 epoch + 新 tabId + 全部 pinned=false）精准恢复文件夹与标签组
+  env.session.epoch = "new-browser-session";
+  const oldTabs = [...env.tabs.values()];
+  env.tabs.clear();
+  groups.clear();
+  oldTabs.forEach((t, idx) => {
+    env.tabs.set(200 + idx, { ...t, id: 200 + idx, index: idx, pinned: false, groupId: -1 });
+  });
+  const restarted = env.newKeeper();
+  await restarted.init();
+  const restartedModel = await restarted.model();
+  const restoredFolder = restartedModel.pinnedLayout.find(n => n.type === "folder" && n.folder.id === folder.id);
+  assert.equal(restoredFolder.items.length, 1);
+  assert.equal(restoredFolder.items[0].sleeping, false);
+  const restoredTabId = restoredFolder.items[0].tabId;
+  assert.equal(env.tabs.get(restoredTabId).pinned, false);
+  assert.ok(env.tabs.get(restoredTabId).groupId >= 500);
 });

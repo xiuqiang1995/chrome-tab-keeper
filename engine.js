@@ -2,6 +2,8 @@ import {
   ALARM_NAME,
   APP_VERSION,
   BACKUP_SCHEMA,
+  PINNED_GROUP_COLOR,
+  PINNED_GROUP_TITLE,
   SCHEMA_VERSION,
   STORAGE_KEY,
   UNDO_CLEAR_WINDOW_MS,
@@ -26,8 +28,74 @@ export class Keeper {
     this.uuid = uuid;
     this.signals = new Map();
     this.activeByWindow = new Map();
+    this.pinnedGroupIds = new Map();
     this.state = null;
     this.lastClear = null;
+  }
+
+  hasTabGroupApi() {
+    return Boolean(this.api.tabs?.group && this.api.tabGroups?.update);
+  }
+
+  isManagedPinnedTab(tabId) {
+    if (tabId == null) return false;
+    return Boolean(this.findFavoriteByTabId(tabId) || this.findPinnedEntry({ tabId }));
+  }
+
+  onTabGroupRemoved(groupId) {
+    for (const [windowId, gid] of this.pinnedGroupIds) {
+      if (gid === groupId) this.pinnedGroupIds.delete(windowId);
+    }
+  }
+
+  async findPinnedGroupId(windowId) {
+    if (!this.hasTabGroupApi()) return null;
+    const cached = this.pinnedGroupIds.get(windowId);
+    if (cached != null && this.api.tabGroups.get) {
+      const existing = await this.api.tabGroups.get(cached).catch(() => null);
+      if (existing && existing.windowId === windowId) return cached;
+      this.pinnedGroupIds.delete(windowId);
+    }
+    if (this.api.tabGroups.query) {
+      const groups = await this.api.tabGroups.query({ windowId }).catch(() => []);
+      const matched = groups.find(g => g.title === PINNED_GROUP_TITLE);
+      if (matched) {
+        this.pinnedGroupIds.set(windowId, matched.id);
+        return matched.id;
+      }
+    }
+    return null;
+  }
+
+  async syncPinnedGroupCollapse(windowId, activeTabId = null) {
+    if (!this.hasTabGroupApi() || windowId == null) return;
+    const groupId = await this.findPinnedGroupId(windowId);
+    if (groupId == null) return;
+    let activeId = activeTabId;
+    if (activeId == null) {
+      const activeTabs = await this.api.tabs.query({ windowId, active: true }).catch(() => []);
+      activeId = activeTabs[0]?.id ?? null;
+    }
+    if (activeId != null && this.isManagedPinnedTab(activeId)) return;
+    const group = this.api.tabGroups.get ? await this.api.tabGroups.get(groupId).catch(() => null) : null;
+    if (group && group.collapsed) return;
+    await this.api.tabGroups.update(groupId, { collapsed: true }).catch(() => {});
+  }
+
+  async ungroupManagedTab(tabId) {
+    if (tabId == null) return null;
+    let tab = await this.api.tabs.get(tabId).catch(() => null);
+    if (!tab || tab.incognito) return tab;
+    if (tab.pinned) {
+      tab = await this.api.tabs.update(tabId, { pinned: false }).catch(() => tab);
+    }
+    if (this.api.tabs?.ungroup && tab.groupId != null && tab.groupId !== -1) {
+      await this.api.tabs.ungroup(tabId).catch(() => {});
+      tab = await this.api.tabs.get(tabId).catch(() => tab);
+    }
+    this.signal(tabId);
+    if (tab) this.remember(tab);
+    return tab;
   }
 
   signal(tabId) {
@@ -146,7 +214,7 @@ export class Keeper {
 
   reconcilePinned(tabs, restarted = false) {
     const livePinned = tabs.filter(tab => tab.pinned);
-    const liveById = new Map(livePinned.map(tab => [tab.id, tab]));
+    const liveById = new Map(tabs.map(tab => [tab.id, tab]));
     const matchedIds = new Set();
     const before = JSON.stringify({
       favorites: this.state.favorites,
@@ -168,7 +236,9 @@ export class Keeper {
     const matchByUrl = (ref) => {
       const targets = [ref.url, ref.pinnedUrl].filter(Boolean);
       if (!targets.length) return null;
-      const tab = livePinned.find(item => !matchedIds.has(item.id) && targets.includes(item.url));
+      const tab =
+        tabs.find(item => !matchedIds.has(item.id) && (item.pinned || (item.groupId != null && item.groupId !== -1)) && targets.includes(item.url)) ||
+        tabs.find(item => !matchedIds.has(item.id) && targets.includes(item.url));
       if (!tab) return null;
       matchedIds.add(tab.id);
       return tab;
@@ -328,22 +398,83 @@ export class Keeper {
   }
 
   async syncPinnedChromeOrder() {
-    const tabs = (await this.api.tabs.query({})).filter(tab => !tab.incognito && tab.pinned);
-    const tabById = new Map(tabs.map(tab => [tab.id, tab]));
+    const allTabs = (await this.api.tabs.query({})).filter(tab => !tab.incognito);
+    if (!this.hasTabGroupApi()) {
+      const tabById = new Map(allTabs.filter(tab => tab.pinned).map(tab => [tab.id, tab]));
+      const orderedIds = this.flattenPinnedTabIds().filter(id => tabById.has(id));
+      const byWindow = new Map();
+      for (const id of orderedIds) {
+        const tab = tabById.get(id);
+        if (!byWindow.has(tab.windowId)) byWindow.set(tab.windowId, []);
+        byWindow.get(tab.windowId).push(id);
+      }
+      for (const [windowId, ids] of byWindow) {
+        for (let index = 0; index < ids.length; index++) {
+          const current = await this.api.tabs.get(ids[index]).catch(() => null);
+          if (current && current.pinned && (current.windowId !== windowId || current.index !== index)) {
+            await this.api.tabs.move(ids[index], { windowId, index }).catch(() => {});
+          }
+        }
+      }
+      return;
+    }
+
+    const tabById = new Map(allTabs.map(tab => [tab.id, tab]));
     const orderedIds = this.flattenPinnedTabIds().filter(id => tabById.has(id));
+    const managedSet = new Set(orderedIds);
     const byWindow = new Map();
     for (const id of orderedIds) {
       const tab = tabById.get(id);
       if (!byWindow.has(tab.windowId)) byWindow.set(tab.windowId, []);
       byWindow.get(tab.windowId).push(id);
     }
+
+    for (const windowId of [...this.pinnedGroupIds.keys()]) {
+      if (!byWindow.has(windowId)) this.pinnedGroupIds.delete(windowId);
+    }
+
     for (const [windowId, ids] of byWindow) {
-      for (let index = 0; index < ids.length; index++) {
-        const current = await this.api.tabs.get(ids[index]).catch(() => null);
-        if (current && current.pinned && (current.windowId !== windowId || current.index !== index)) {
-          await this.api.tabs.move(ids[index], { windowId, index }).catch(() => {});
+      for (const id of ids) {
+        const tab = tabById.get(id);
+        if (tab?.pinned) {
+          const updated = await this.api.tabs.update(id, { pinned: false }).catch(() => tab);
+          if (updated) tabById.set(id, updated);
         }
       }
+
+      let groupId = await this.findPinnedGroupId(windowId);
+      const groupOptions = groupId != null
+        ? { groupId, tabIds: ids }
+        : { tabIds: ids, createProperties: { windowId } };
+      try {
+        groupId = await this.api.tabs.group(groupOptions);
+      } catch {
+        groupId = await this.api.tabs.group({ tabIds: ids, createProperties: { windowId } }).catch(() => null);
+      }
+      if (groupId == null) continue;
+      this.pinnedGroupIds.set(windowId, groupId);
+
+      const currentTabsInWin = (await this.api.tabs.query({ windowId })).filter(t => !t.incognito);
+      const nativePinnedCount = currentTabsInWin.filter(t => t.pinned && !managedSet.has(t.id)).length;
+      if (this.api.tabGroups.move) {
+        await this.api.tabGroups.move(groupId, { windowId, index: nativePinnedCount }).catch(() => {});
+      }
+      for (let i = 0; i < ids.length; i++) {
+        const targetIndex = nativePinnedCount + i;
+        const current = await this.api.tabs.get(ids[i]).catch(() => null);
+        if (current && (current.windowId !== windowId || current.index !== targetIndex)) {
+          await this.api.tabs.move(ids[i], { windowId, index: targetIndex }).catch(() => {});
+        }
+      }
+
+      const activeTab = currentTabsInWin.find(t => t.active);
+      const activeInGroup = Boolean(activeTab && managedSet.has(activeTab.id));
+      const updatePatch = {
+        title: PINNED_GROUP_TITLE,
+        color: PINNED_GROUP_COLOR
+      };
+      if (!activeInGroup) updatePatch.collapsed = true;
+      await this.api.tabGroups.update(groupId, updatePatch).catch(() => {});
     }
   }
 
@@ -378,6 +509,7 @@ export class Keeper {
       if (!ids.has(Number(tabId))) delete this.state.live[tabId];
     }
     this.reconcilePinned(tabs, restarted);
+    await this.syncPinnedChromeOrder();
     if (migratedFrom !== null) {
       this.state.diagnostics.push({ at: this.now(), code: `migrated:v${migratedFrom}->v${SCHEMA_VERSION}` });
       this.state.diagnostics = this.state.diagnostics.slice(-80);
@@ -515,10 +647,11 @@ export class Keeper {
       pinnedLayout,
       tabs: tabs.map(tab => {
         const pinnedMeta = pinnedMetaByTabId.get(tab.id);
+        const isManaged = Boolean(pinnedMeta || favoriteByTabId.has(tab.id));
         return {
           id: tab.id,
           windowId: tab.windowId,
-          pinned: tab.pinned,
+          pinned: Boolean(tab.pinned || isManaged),
           active: tab.active,
           windowNumber: windowNumbers.get(tab.windowId),
           url: tab.url || "",
@@ -532,8 +665,8 @@ export class Keeper {
           drifted: Boolean(pinnedMeta?.drifted),
           protectedPage: isProtectedUrl(tab.url),
           lastUsed: lastUsed(tab, this.state.live[tab.id], this.signals.get(tab.id)),
-          protection: protectedReason(tab),
-          due: eligible(tab, this.state.live[tab.id], this.state.settings, now, this.signals.get(tab.id))
+          protection: protectedReason(tab, isManaged),
+          due: eligible(tab, this.state.live[tab.id], this.state.settings, now, this.signals.get(tab.id), isManaged)
         };
       }),
       archives: structuredClone(this.state.archives),
@@ -555,45 +688,46 @@ export class Keeper {
       this.remember(tab);
       const after = this.state.live[tabId];
       let layoutChanged = false;
+      let needsGroupSync = false;
       const fav = this.findFavoriteByTabId(tabId);
-      if (!tab.pinned) {
-        if (fav) {
-          this.removeFavoriteByTabId(tabId);
+      const foundPinned = fav ? null : this.findPinnedEntry({ tabId });
+      if (fav) {
+        const nextUrl = tab.url || fav.url;
+        const nextTitle = tab.title || fav.title;
+        const nextIcon = tab.favIconUrl || fav.favIconUrl;
+        if (fav.url !== nextUrl || fav.title !== nextTitle || fav.favIconUrl !== nextIcon) {
+          fav.url = nextUrl;
+          fav.title = nextTitle;
+          fav.favIconUrl = nextIcon;
+          if (!fav.pinnedUrl && nextUrl) fav.pinnedUrl = nextUrl;
           layoutChanged = true;
         }
-        if (this.removeTabFromPinnedLayout(tabId)) {
+        if (this.hasTabGroupApi() && tab.pinned) needsGroupSync = true;
+      } else if (foundPinned) {
+        const { entry } = foundPinned;
+        const nextUrl = tab.url || entry.url;
+        const nextTitle = tab.title || entry.title;
+        const nextIcon = tab.favIconUrl || entry.favIconUrl;
+        if (entry.url !== nextUrl || entry.title !== nextTitle || entry.favIconUrl !== nextIcon || entry.sleeping) {
+          // Keep entry.pinnedUrl immutable so ↺ reset works after in-tab navigation!
+          entry.url = nextUrl;
+          entry.title = nextTitle;
+          entry.favIconUrl = nextIcon;
+          if (!entry.pinnedUrl && nextUrl) entry.pinnedUrl = nextUrl;
+          entry.sleeping = false;
           layoutChanged = true;
         }
-      } else {
-        if (fav) {
-          const nextUrl = tab.url || fav.url;
-          const nextTitle = tab.title || fav.title;
-          const nextIcon = tab.favIconUrl || fav.favIconUrl;
-          if (fav.url !== nextUrl || fav.title !== nextTitle || fav.favIconUrl !== nextIcon) {
-            fav.url = nextUrl;
-            fav.title = nextTitle;
-            fav.favIconUrl = nextIcon;
-            if (!fav.pinnedUrl && nextUrl) fav.pinnedUrl = nextUrl;
-            layoutChanged = true;
-          }
-        } else {
-          const found = this.findPinnedEntry({ tabId });
-          if (found) {
-            const { entry } = found;
-            const nextUrl = tab.url || entry.url;
-            const nextTitle = tab.title || entry.title;
-            const nextIcon = tab.favIconUrl || entry.favIconUrl;
-            if (entry.url !== nextUrl || entry.title !== nextTitle || entry.favIconUrl !== nextIcon || entry.sleeping) {
-              // Keep entry.pinnedUrl immutable so ↺ reset works after in-tab navigation!
-              entry.url = nextUrl;
-              entry.title = nextTitle;
-              entry.favIconUrl = nextIcon;
-              if (!entry.pinnedUrl && nextUrl) entry.pinnedUrl = nextUrl;
-              entry.sleeping = false;
-              layoutChanged = true;
-            }
-          }
-        }
+        if (this.hasTabGroupApi() && tab.pinned) needsGroupSync = true;
+      } else if (tab.pinned) {
+        // User natively pinned a tab in Chrome -> absorb into Pinned and move into tab group.
+        this.state.pinnedItems.push({ type: "tab", ...this.makePinnedEntry(tab) });
+        layoutChanged = true;
+        needsGroupSync = true;
+      }
+      if (needsGroupSync) {
+        await this.syncPinnedChromeOrder();
+      } else if (tab.active && !fav && !foundPinned) {
+        await this.syncPinnedGroupCollapse(tab.windowId, tabId);
       }
       if (
         layoutChanged ||
@@ -644,15 +778,24 @@ export class Keeper {
       ? (await this.api.tabs.query({ active: true, lastFocusedWindow: true }))[0]
       : await this.api.tabs.get(tabId);
     if (!tab || tab.incognito) throw new Error("没有可操作的普通标签。");
-    const updated = await this.api.tabs.update(tab.id, { pinned: !tab.pinned });
-    this.signal(tab.id);
-    this.remember(updated);
-    if (!updated.pinned) {
+    const currentlyPinned = Boolean(tab.pinned || this.isManagedPinnedTab(tab.id));
+    if (currentlyPinned) {
       this.removeFavoriteByTabId(tab.id);
       this.removeTabFromPinnedLayout(tab.id);
+      await this.ungroupManagedTab(tab.id);
+      await this.syncPinnedChromeOrder();
     } else {
       this.removeTabFromPinnedLayout(tab.id);
-      this.state.pinnedItems.push({ type: "tab", ...this.makePinnedEntry(updated) });
+      this.state.pinnedItems.push({ type: "tab", ...this.makePinnedEntry(tab) });
+      if (!this.hasTabGroupApi()) {
+        const updated = await this.api.tabs.update(tab.id, { pinned: true });
+        this.signal(tab.id);
+        this.remember(updated);
+      } else {
+        this.signal(tab.id);
+        this.remember(tab);
+        await this.syncPinnedChromeOrder();
+      }
     }
     await this.save();
     await this.log("pin-toggled");
@@ -708,7 +851,7 @@ export class Keeper {
     }
     const targetUrl = entry.pinnedUrl || entry.url;
     if (!targetUrl) throw new Error("没有可恢复的地址。");
-    const created = await this.api.tabs.create({ url: targetUrl, pinned: true, active: true });
+    const created = await this.api.tabs.create({ url: targetUrl, pinned: !this.hasTabGroupApi(), active: true });
     entry.tabId = created.id;
     entry.sleeping = false;
     entry.url = created.url || targetUrl;
@@ -747,12 +890,9 @@ export class Keeper {
     const liveTabId = found?.entry?.tabId ?? tabId;
     this.removeTabFromPinnedLayout(liveTabId, found?.entry?.id || pinnedId);
     if (liveTabId != null) {
-      try {
-        const updated = await this.api.tabs.update(liveTabId, { pinned: false });
-        this.signal(liveTabId);
-        this.remember(updated);
-      } catch {}
+      await this.ungroupManagedTab(liveTabId);
     }
+    await this.syncPinnedChromeOrder();
     await this.save();
     await this.log("pinned-unpinned");
     return { unpinned: true };
@@ -789,7 +929,7 @@ export class Keeper {
       if (existingFav) return existingFav;
       const existingPinned = this.findPinnedEntry({ tabId });
       const preservedPinnedUrl = existingPinned?.entry?.pinnedUrl || tab.url || "";
-      if (!tab.pinned) {
+      if (!this.hasTabGroupApi() && !tab.pinned) {
         tab = await this.api.tabs.update(tabId, { pinned: true });
         this.signal(tabId);
         this.remember(tab);
@@ -834,12 +974,9 @@ export class Keeper {
     if (idx < 0) throw new Error("Favorite 不存在。");
     const [removed] = this.state.favorites.splice(idx, 1);
     if (unpin && removed.tabId != null) {
-      try {
-        const updated = await this.api.tabs.update(removed.tabId, { pinned: false });
-        this.signal(removed.tabId);
-        this.remember(updated);
-      } catch {}
+      await this.ungroupManagedTab(removed.tabId);
     }
+    await this.syncPinnedChromeOrder();
     await this.save();
     await this.log("favorite-removed");
     return { removed: true };
@@ -879,7 +1016,7 @@ export class Keeper {
       }
     }
     const targetUrl = fav.pinnedUrl || fav.url;
-    const created = await this.api.tabs.create({ url: targetUrl, pinned: true, active: true });
+    const created = await this.api.tabs.create({ url: targetUrl, pinned: !this.hasTabGroupApi(), active: true });
     fav.tabId = created.id;
     fav.url = created.url || targetUrl;
     if (created.title && created.title !== "Original") fav.title = created.title;
@@ -986,7 +1123,7 @@ export class Keeper {
       const existing = this.findPinnedEntry({ tabId });
       const preservedUrl = existing?.entry?.pinnedUrl || tab.url || "";
       const preservedId = existing?.entry?.id || null;
-      if (!tab.pinned) {
+      if (!this.hasTabGroupApi() && !tab.pinned) {
         tab = await this.api.tabs.update(tabId, { pinned: true });
         this.signal(tabId);
         this.remember(tab);
@@ -1074,7 +1211,7 @@ export class Keeper {
       const existing = this.findPinnedEntry({ tabId });
       const preservedUrl = existing?.entry?.pinnedUrl || tab.url || "";
       const preservedId = existing?.entry?.id || null;
-      if (!tab.pinned) {
+      if (!this.hasTabGroupApi() && !tab.pinned) {
         tab = await this.api.tabs.update(tabId, { pinned: true });
         this.signal(tabId);
         this.remember(tab);
@@ -1218,11 +1355,13 @@ export class Keeper {
 
     if (!pinned && anchorId != null) {
       const target = await this.api.tabs.get(anchorId);
-      if (target.incognito || target.pinned !== pinned) throw new Error("目标已变化，请重新拖动。");
+      const targetPinned = Boolean(target.pinned || this.isManagedPinnedTab(target.id));
+      if (target.incognito || targetPinned !== pinned) throw new Error("目标已变化，请重新拖动。");
       windowId = target.windowId;
     } else if (pinned && anchorKind === "tab" && anchorId != null) {
       const target = await this.api.tabs.get(anchorId);
-      if (target.incognito || !target.pinned) throw new Error("目标已变化，请重新拖动。");
+      const targetPinned = Boolean(target.pinned || this.isManagedPinnedTab(target.id));
+      if (target.incognito || !targetPinned) throw new Error("目标已变化，请重新拖动。");
       windowId = target.windowId;
     }
 
@@ -1234,7 +1373,7 @@ export class Keeper {
     const preservedUrl = existingPinned?.entry?.pinnedUrl || tab.url || "";
     const preservedId = existingPinned?.entry?.id || null;
 
-    if (tab.pinned !== pinned) {
+    if (!this.hasTabGroupApi() && tab.pinned !== pinned) {
       tab = await this.api.tabs.update(tabId, { pinned });
       this.signal(tabId);
       this.remember(tab);
@@ -1271,10 +1410,11 @@ export class Keeper {
 
     this.removeFavoriteByTabId(tabId);
     this.removeTabFromPinnedLayout(tabId);
+    tab = (await this.ungroupManagedTab(tabId)) || tab;
     const siblings = (await this.api.tabs.query({ windowId })).filter(item => item.id !== tabId);
     let index;
     if (anchorId != null) {
-      const position = siblings.findIndex(item => item.id === anchorId && item.pinned === pinned);
+      const position = siblings.findIndex(item => item.id === anchorId && !(item.pinned || this.isManagedPinnedTab(item.id)));
       if (position < 0) throw new Error("目标标签已移动，请重试。");
       index = position + Number(after);
     } else {
@@ -1283,6 +1423,7 @@ export class Keeper {
     if (tab.windowId !== windowId || tab.index !== index) {
       await this.api.tabs.move(tabId, { windowId, index });
     }
+    await this.syncPinnedChromeOrder();
     await this.save();
   }
 
@@ -1418,6 +1559,7 @@ export class Keeper {
     }
 
     this.reconcilePinned(tabs, true);
+    await this.syncPinnedChromeOrder();
     await this.save();
     await this.log(`import:${mode}`);
     return {
@@ -1431,7 +1573,14 @@ export class Keeper {
   async sweep() {
     if (!this.state.settings.enabled) return { closed: 0, failed: 0 };
     const { closed, failed } = await this.archiveMatching(
-      (tab) => eligible(tab, this.state.live[tab.id], this.state.settings, this.now(), this.signals.get(tab.id)),
+      (tab) => eligible(
+        tab,
+        this.state.live[tab.id],
+        this.state.settings,
+        this.now(),
+        this.signals.get(tab.id),
+        this.isManagedPinnedTab(tab.id)
+      ),
       20
     );
     return { closed, failed };
@@ -1441,7 +1590,7 @@ export class Keeper {
     if (!Array.isArray(entries)) throw new Error("请选择要归档的标签。");
     const targets = new Map(entries.map(entry => [entry.id, entry.url]));
     const { closed, failed, closedItems } = await this.archiveMatching(
-      tab => targets.get(tab.id) === tab.url && !protectedReason(tab),
+      tab => targets.get(tab.id) === tab.url && !protectedReason(tab, this.isManagedPinnedTab(tab.id)),
       targets.size
     );
     if (closedItems.length) {
@@ -1474,8 +1623,8 @@ export class Keeper {
     const matcher = tab => {
       if (tab.incognito) return false;
       if (targetWindowId != null && tab.windowId !== targetWindowId) return false;
-      if (tab.pinned || favoriteTabIds.has(tab.id)) return false;
-      if (protectedReason(tab)) return false;
+      if (tab.pinned || favoriteTabIds.has(tab.id) || this.isManagedPinnedTab(tab.id)) return false;
+      if (protectedReason(tab, this.isManagedPinnedTab(tab.id))) return false;
       if (entryMap && entryMap.get(tab.id) !== tab.url) return false;
       if (q) {
         const alias = this.state.aliases[tab.url] || "";

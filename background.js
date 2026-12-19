@@ -100,6 +100,10 @@ for (const event of [chrome.tabs.onMoved, chrome.tabs.onAttached, chrome.tabs.on
   event?.addListener(() => hub.scheduleBroadcast());
 }
 
+chrome.tabGroups?.onRemoved?.addListener(group => {
+  keeper.onTabGroupRemoved(group.id);
+});
+
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === ALARM_NAME) {
     background(async () => {

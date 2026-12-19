@@ -14,6 +14,8 @@ export const DEFAULT_DRAWER_OPACITY = 94;
 export const MIN_DRAWER_OPACITY = 30;
 export const MAX_DRAWER_OPACITY = 100;
 export const BACKUP_SCHEMA = "chrome-tab-keeper-backup";
+export const PINNED_GROUP_TITLE = "固定";
+export const PINNED_GROUP_COLOR = "grey";
 
 export function defaultSettings() {
   return {
@@ -68,22 +70,22 @@ export function lastUsed(tab, record, signal = 0) {
   return Math.max(record?.lastUsed || 0, tab.lastAccessed || 0, signal);
 }
 
-export function protectedReason(tab) {
+export function protectedReason(tab, managedPinned = false) {
   if (tab.incognito) return "无痕标签";
   if (tab.active) return "正在使用";
-  if (tab.pinned) return "已固定";
+  if (tab.pinned || managedPinned) return "已固定";
   if (tab.audible) return "正在发声";
   if (!webUrl(tab.url)) return "内部或特殊页面";
   if (tab.pendingUrl || tab.status === "loading") return "正在加载";
   return "";
 }
 
-export function eligible(tab, record, settings, now, signal = 0) {
+export function eligible(tab, record, settings, now, signal = 0, managedPinned = false) {
   return Boolean(
     settings.enabled &&
     record &&
     record.url === tab.url &&
-    !protectedReason(tab) &&
+    !protectedReason(tab, managedPinned) &&
     now - lastUsed(tab, record, signal) >= settings.hours * 3600000 &&
     !(record.retryAfter > now)
   );
