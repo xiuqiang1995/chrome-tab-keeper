@@ -94,7 +94,9 @@
         this.onInvalidated?.();
         throw new Error("扩展已更新，请刷新页面。");
       }
-      if (this.port) {
+      // sidePanel.open() requires Chrome's user gesture propagation, which only works
+      // over direct runtime.sendMessage (not Port.postMessage).
+      if (this.port && type !== "openSidePanel") {
         try {
           return await new Promise((resolve, reject) => {
             const requestId = ++this.reqId;

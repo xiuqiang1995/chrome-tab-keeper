@@ -33,6 +33,13 @@ chrome.runtime.onConnect.addListener(port => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || sender.tab?.incognito) return false;
+  if (message?.type === "openSidePanel") {
+    hub.openSidePanelImmediate(sender).then(
+      data => sendResponse({ ok: true, data }),
+      error => sendResponse({ ok: false, error: error.message || "打开原生侧栏失败，请重试。" })
+    );
+    return true;
+  }
   enqueue(() => hub.handleAction(message, sender)).then(
     data => sendResponse({ ok: true, data }),
     error => sendResponse({ ok: false, error: error.message || "操作失败，请稍后重试。" })

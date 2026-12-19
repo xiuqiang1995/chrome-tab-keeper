@@ -64,11 +64,38 @@ export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
     return "sidepanel-fallback";
   }
 
+  function formatSidePanelOpenError(error) {
+    const msg = error?.message || "";
+    if (/user gesture/i.test(msg)) {
+      return new Error("Chrome 限制无法从当前页面直接唤起原生侧栏，请点击浏览器右上角「侧边栏」图标或在空白新标签页按 ⌥S 打开。");
+    }
+    return error instanceof Error ? error : new Error(msg || "打开原生侧栏失败，请重试。");
+  }
+
+  function openSidePanelImmediate(sender) {
+    const windowId = sender?.tab?.windowId;
+    if (windowId != null) {
+      // Must call sidePanel.open() synchronously inside the message listener to preserve Chrome user gesture.
+      try {
+        return Promise.resolve(api.sidePanel.open({ windowId })).then(
+          () => ({ opened: true }),
+          error => { throw formatSidePanelOpenError(error); }
+        );
+      } catch (error) {
+        return Promise.reject(formatSidePanelOpenError(error));
+      }
+    }
+    return api.windows.getLastFocused().then(win =>
+      api.sidePanel.open({ windowId: win.id }).then(
+        () => ({ opened: true }),
+        error => { throw formatSidePanelOpenError(error); }
+      )
+    );
+  }
+
   async function handleAction(message, sender) {
     if (message.type === "openSidePanel") {
-      const windowId = sender?.tab?.windowId ?? (await api.windows.getLastFocused()).id;
-      await api.sidePanel.open({ windowId });
-      return { opened: true };
+      return openSidePanelImmediate(sender);
     }
     const data = await keeper.handle(message, sender);
     if (!READ_ONLY_TYPES.has(message.type)) scheduleBroadcast();
@@ -128,6 +155,7 @@ export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
     ports,
     attachPort,
     handleAction,
+    openSidePanelImmediate,
     toggleSurfaceForTab,
     scheduleBroadcast,
     broadcastNow

@@ -176,3 +176,20 @@ test("原生侧栏与网页浮层抽屉互斥广播：侧栏开启时 sidepanelO
   await new Promise(r => setTimeout(r, 20));
   assert.equal(contentPort.messages.filter(m => m.type === "state").at(-1).data.sidepanelOpen, false);
 });
+
+test("openSidePanelImmediate 同步直调 sidePanel.open 保留用户手势，且将 user gesture 错误转为中文指引", async () => {
+  const env = makeEnv();
+  const pending = env.hub.openSidePanelImmediate({ tab: { id: 1, windowId: 7 } });
+  // Must invoke sidePanel.open synchronously before awaiting any microtask
+  assert.deepEqual(env.sidePanelOpens, [{ windowId: 7 }]);
+  const result = await pending;
+  assert.deepEqual(result, { opened: true });
+
+  env.api.sidePanel.open = async () => {
+    throw new Error("`sidePanel.open()` may only be called in response to a user gesture.");
+  };
+  await assert.rejects(
+    () => env.hub.openSidePanelImmediate({ tab: { id: 1, windowId: 7 } }),
+    /无法从当前页面直接唤起原生侧栏/
+  );
+});
