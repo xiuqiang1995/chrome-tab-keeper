@@ -90,23 +90,52 @@ export class Keeper {
     return (this.state.favorites || []).find(item => item.id === favoriteId) || null;
   }
 
-  findPinnedEntry({ pinnedId = null, tabId = null } = {}) {
-    for (let i = 0; i < this.state.pinnedItems.length; i++) {
-      const node = this.state.pinnedItems[i];
-      if (node.type === "tab") {
-        if ((pinnedId && node.id === pinnedId) || (tabId != null && node.tabId === tabId)) {
-          return { entry: node, folderId: null, nodeIndex: i, itemIndex: -1 };
-        }
-      } else if (node.type === "folder") {
-        for (let j = 0; j < node.items.length; j++) {
-          const item = node.items[j];
-          if ((pinnedId && item.id === pinnedId) || (tabId != null && item.tabId === tabId)) {
-            return { entry: item, folderId: node.folderId, nodeIndex: i, itemIndex: j };
-          }
-        }
+  findPinnedEntry({ pinnedId = null, tabId = null } = {}, list = this.state.pinnedItems, folderId = null) {
+    for (let i = 0; i < list.length; i++) {
+      const node = list[i];
+      if (node.type === "folder") {
+        const found = this.findPinnedEntry({ pinnedId, tabId }, node.items || [], node.folderId);
+        if (found) return found;
+      } else if ((pinnedId && node.id === pinnedId) || (tabId != null && node.tabId === tabId)) {
+        return { entry: node, folderId, list, index: i };
       }
     }
     return null;
+  }
+
+  findFolderLocation(folderId, list = this.state.pinnedItems, parentFolderId = null) {
+    for (let i = 0; i < list.length; i++) {
+      const node = list[i];
+      if (node.type !== "folder") continue;
+      if (node.folderId === folderId) {
+        return { node, parentFolderId, list, index: i };
+      }
+      const found = this.findFolderLocation(folderId, node.items || [], node.folderId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  containsFolder(folderNode, targetFolderId) {
+    if (!folderNode || folderNode.type !== "folder") return false;
+    if (folderNode.folderId === targetFolderId) return true;
+    for (const child of folderNode.items || []) {
+      if (child.type === "folder" && this.containsFolder(child, targetFolderId)) return true;
+    }
+    return false;
+  }
+
+  findAnchorIndex(list, { anchorKind = null, anchorId = null, after = false } = {}) {
+    if (anchorId == null) return list.length;
+    let pos = -1;
+    if (anchorKind === "folder") {
+      pos = list.findIndex(node => node.type === "folder" && node.folderId === anchorId);
+    } else if (anchorKind === "pinned") {
+      pos = list.findIndex(node => node.type !== "folder" && node.id === anchorId);
+    } else if (anchorKind === "tab") {
+      pos = list.findIndex(node => node.type !== "folder" && node.tabId === anchorId);
+    }
+    return pos >= 0 ? pos + Number(after) : list.length;
   }
 
   removeFavoriteByTabId(tabId) {
@@ -177,20 +206,20 @@ export class Keeper {
     }
     this.state.favorites = nextFavorites;
 
-    // Pass 1: exact tabId match across top-level tabs and folder items.
+    // Pass 1: exact tabId match across arbitrarily nested folders and tabs.
     const folderIds = new Set(this.state.folders.map(folder => folder.id));
-    const staged = [];
-    for (const node of this.state.pinnedItems) {
-      if (node.type === "tab") {
-        staged.push({ type: "tab", resolved: matchById(node), raw: node });
-      } else if (node.type === "folder" && folderIds.has(node.folderId)) {
-        const stagedChildren = (node.items || []).map(child => ({
-          resolved: matchById(child),
-          raw: child
-        }));
-        staged.push({ type: "folder", folderId: node.folderId, children: stagedChildren });
+    const stageList = (list) => {
+      const out = [];
+      for (const node of Array.isArray(list) ? list : []) {
+        if (node.type === "folder" && folderIds.has(node.folderId)) {
+          out.push({ type: "folder", folderId: node.folderId, children: stageList(node.items) });
+        } else if (node.type !== "folder") {
+          out.push({ type: "tab", resolved: matchById(node), raw: node });
+        }
       }
-    }
+      return out;
+    };
+    const staged = stageList(this.state.pinnedItems);
 
     const bindOrSleep = (raw, resolved) => {
       const tab = resolved || matchByUrl(raw);
@@ -222,22 +251,22 @@ export class Keeper {
     };
 
     // Pass 2: URL fallback match for browser restarts / imported layouts; unmatched stay sleeping.
-    const nextPinnedItems = [];
     const seenFolderIds = new Set();
-    for (const entry of staged) {
-      if (entry.type === "tab") {
-        const bound = bindOrSleep(entry.raw, entry.resolved);
-        if (bound) nextPinnedItems.push({ type: "tab", ...bound });
-      } else if (entry.type === "folder" && !seenFolderIds.has(entry.folderId)) {
-        seenFolderIds.add(entry.folderId);
-        const items = [];
-        for (const child of entry.children) {
-          const bound = bindOrSleep(child.raw, child.resolved);
-          if (bound) items.push(bound);
+    const resolveList = (list) => {
+      const out = [];
+      for (const entry of list) {
+        if (entry.type === "folder") {
+          if (seenFolderIds.has(entry.folderId)) continue;
+          seenFolderIds.add(entry.folderId);
+          out.push({ type: "folder", folderId: entry.folderId, items: resolveList(entry.children) });
+        } else {
+          const bound = bindOrSleep(entry.raw, entry.resolved);
+          if (bound) out.push({ type: "tab", ...bound });
         }
-        nextPinnedItems.push({ type: "folder", folderId: entry.folderId, items });
       }
-    }
+      return out;
+    };
+    const nextPinnedItems = resolveList(staged);
 
     // Preserve empty folders defined in state.folders.
     for (const folder of this.state.folders) {
@@ -266,23 +295,20 @@ export class Keeper {
 
   removeTabFromPinnedLayout(tabId, pinnedId = null) {
     let removed = false;
-    const next = [];
-    for (const node of this.state.pinnedItems) {
-      if (node.type === "tab") {
-        if ((tabId != null && node.tabId === tabId) || (pinnedId && node.id === pinnedId)) {
+    const filterList = (list) => {
+      const next = [];
+      for (const node of Array.isArray(list) ? list : []) {
+        if (node.type === "folder") {
+          next.push({ ...node, items: filterList(node.items) });
+        } else if ((tabId != null && node.tabId === tabId) || (pinnedId && node.id === pinnedId)) {
           removed = true;
-          continue;
+        } else {
+          next.push(node);
         }
-        next.push(node);
-      } else if (node.type === "folder") {
-        const filtered = node.items.filter(item =>
-          !((tabId != null && item.tabId === tabId) || (pinnedId && item.id === pinnedId))
-        );
-        if (filtered.length !== node.items.length) removed = true;
-        next.push({ ...node, items: filtered });
       }
-    }
-    this.state.pinnedItems = next;
+      return next;
+    };
+    this.state.pinnedItems = filterList(this.state.pinnedItems);
     return removed;
   }
 
@@ -291,14 +317,13 @@ export class Keeper {
     for (const fav of this.state.favorites || []) {
       if (fav.tabId != null) ids.push(fav.tabId);
     }
-    for (const node of this.state.pinnedItems) {
-      if (node.type === "tab" && node.tabId != null) ids.push(node.tabId);
-      else if (node.type === "folder") {
-        for (const item of node.items) {
-          if (item.tabId != null) ids.push(item.tabId);
-        }
+    const walk = (list) => {
+      for (const node of Array.isArray(list) ? list : []) {
+        if (node.type === "folder") walk(node.items);
+        else if (node.tabId != null) ids.push(node.tabId);
       }
-    }
+    };
+    walk(this.state.pinnedItems);
     return ids;
   }
 
@@ -436,29 +461,34 @@ export class Keeper {
       };
     };
 
-    const pinnedLayout = [];
-    for (const node of this.state.pinnedItems) {
-      if (node.type === "tab") {
-        pinnedLayout.push({
-          type: "tab",
-          ...serializePinnedEntry(node, null)
-        });
-      } else if (node.type === "folder" && folderMap.has(node.folderId)) {
-        const items = [];
-        const tabIds = [];
-        for (const item of node.items) {
-          const serialized = serializePinnedEntry(item, node.folderId);
-          items.push(serialized);
+    const serializeNodes = (list, parentFolderId = null) => {
+      const layout = [];
+      const tabIds = [];
+      let totalTabCount = 0;
+      for (const node of Array.isArray(list) ? list : []) {
+        if (node.type === "folder") {
+          if (!folderMap.has(node.folderId)) continue;
+          const childResult = serializeNodes(node.items, node.folderId);
+          layout.push({
+            type: "folder",
+            folder: structuredClone(folderMap.get(node.folderId)),
+            parentFolderId,
+            tabIds: childResult.tabIds,
+            totalTabCount: childResult.totalTabCount,
+            items: childResult.layout
+          });
+          tabIds.push(...childResult.tabIds);
+          totalTabCount += childResult.totalTabCount;
+        } else {
+          const serialized = serializePinnedEntry(node, parentFolderId);
+          layout.push({ type: "tab", ...serialized });
           if (serialized.tabId != null) tabIds.push(serialized.tabId);
+          totalTabCount += 1;
         }
-        pinnedLayout.push({
-          type: "folder",
-          folder: structuredClone(folderMap.get(node.folderId)),
-          tabIds,
-          items
-        });
       }
-    }
+      return { layout, tabIds, totalTabCount };
+    };
+    const pinnedLayout = serializeNodes(this.state.pinnedItems, null).layout;
 
     const now = this.now();
     let undoClear = null;
@@ -928,8 +958,20 @@ export class Keeper {
     await this.save();
   }
 
-  async createFolder({ name = "新建文件夹", tabId = null, pinnedId = null } = {}) {
+  async createFolder({ name = "新建文件夹", tabId = null, pinnedId = null, parentFolderId = null } = {}) {
     const folderName = safeFolderName(name);
+    let targetList = this.state.pinnedItems;
+    let insertAt = 0;
+
+    if (parentFolderId != null) {
+      const parentLoc = this.findFolderLocation(parentFolderId);
+      if (!parentLoc) throw new Error("父文件夹不存在。");
+      targetList = parentLoc.node.items;
+      insertAt = targetList.length;
+      const parentMeta = this.state.folders.find(item => item.id === parentFolderId);
+      if (parentMeta) parentMeta.collapsed = false;
+    }
+
     const folder = {
       id: this.uuid(),
       name: folderName,
@@ -937,7 +979,6 @@ export class Keeper {
       createdAt: this.now()
     };
     const items = [];
-    let insertAt = 0;
 
     if (tabId != null) {
       let tab = await this.api.tabs.get(tabId);
@@ -951,23 +992,37 @@ export class Keeper {
         this.remember(tab);
       }
       this.removeFavoriteByTabId(tabId);
-      const existingTopIndex = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.tabId === tabId);
-      if (existingTopIndex >= 0) insertAt = existingTopIndex;
+      if (parentFolderId == null && existing) {
+        targetList = existing.list;
+        insertAt = existing.index;
+      }
       this.removeTabFromPinnedLayout(tabId);
-      items.push(this.makePinnedEntry(tab, preservedUrl, preservedId));
+      items.push({ type: "tab", ...this.makePinnedEntry(tab, preservedUrl, preservedId) });
     } else if (pinnedId != null) {
       const found = this.findPinnedEntry({ pinnedId });
       if (found) {
         const entryCopy = structuredClone(found.entry);
-        const existingTopIndex = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.id === pinnedId);
-        if (existingTopIndex >= 0) insertAt = existingTopIndex;
+        if (parentFolderId == null) {
+          targetList = found.list;
+          insertAt = found.index;
+        }
         this.removeTabFromPinnedLayout(entryCopy.tabId, entryCopy.id);
-        items.push(entryCopy);
+        items.push({ type: "tab", ...entryCopy });
       }
     }
 
+    // Re-locate parent list after removeTabFromPinnedLayout (which clones folder wrappers)
+    if (parentFolderId != null) {
+      const parentLoc = this.findFolderLocation(parentFolderId);
+      targetList = parentLoc ? parentLoc.node.items : this.state.pinnedItems;
+      insertAt = Math.min(insertAt, targetList.length);
+    } else {
+      targetList = this.state.pinnedItems;
+      insertAt = Math.min(insertAt, targetList.length);
+    }
+
     this.state.folders.push(folder);
-    this.state.pinnedItems.splice(insertAt, 0, { type: "folder", folderId: folder.id, items });
+    targetList.splice(insertAt, 0, { type: "folder", folderId: folder.id, items });
     if (items.length) await this.syncPinnedChromeOrder();
     await this.save();
     await this.log("folder-created");
@@ -993,13 +1048,14 @@ export class Keeper {
   async dissolveFolder(folderId) {
     const folderIndex = this.state.folders.findIndex(item => item.id === folderId);
     if (folderIndex < 0) throw new Error("文件夹不存在。");
-    const nodeIndex = this.state.pinnedItems.findIndex(node => node.type === "folder" && node.folderId === folderId);
+    const loc = this.findFolderLocation(folderId);
     let kept = 0;
-    if (nodeIndex >= 0) {
-      const node = this.state.pinnedItems[nodeIndex];
-      const replacement = node.items.map(item => ({ type: "tab", ...structuredClone(item) }));
+    if (loc) {
+      const replacement = (loc.node.items || []).map(item =>
+        item.type === "folder" ? structuredClone(item) : { type: "tab", ...structuredClone(item) }
+      );
       kept = replacement.length;
-      this.state.pinnedItems.splice(nodeIndex, 1, ...replacement);
+      loc.list.splice(loc.index, 1, ...replacement);
     }
     this.state.folders.splice(folderIndex, 1);
     await this.syncPinnedChromeOrder();
@@ -1008,9 +1064,8 @@ export class Keeper {
     return { kept };
   }
 
-  async moveToFolder({ tabId = null, pinnedId = null, folderId, anchorTabId = null, anchorPinnedId = null, after = false }) {
-    const folderNode = this.state.pinnedItems.find(node => node.type === "folder" && node.folderId === folderId);
-    if (!folderNode) throw new Error("目标文件夹不存在。");
+  async moveToFolder({ tabId = null, pinnedId = null, folderId, anchorKind = null, anchorId = null, anchorTabId = null, anchorPinnedId = null, after = false }) {
+    if (!this.findFolderLocation(folderId)) throw new Error("目标文件夹不存在。");
 
     let entry;
     if (tabId != null) {
@@ -1024,82 +1079,84 @@ export class Keeper {
         this.signal(tabId);
         this.remember(tab);
       }
-      if (anchorTabId === tabId) return;
+      if (anchorTabId === tabId || (anchorKind === "tab" && anchorId === tabId)) return;
       this.removeFavoriteByTabId(tabId);
       this.removeTabFromPinnedLayout(tabId);
-      entry = this.makePinnedEntry(tab, preservedUrl, preservedId);
+      entry = { type: "tab", ...this.makePinnedEntry(tab, preservedUrl, preservedId) };
     } else if (pinnedId != null) {
       const found = this.findPinnedEntry({ pinnedId });
       if (!found) throw new Error("固定标签不存在。");
-      if (anchorPinnedId === pinnedId) return;
-      entry = structuredClone(found.entry);
+      if (anchorPinnedId === pinnedId || (anchorKind === "pinned" && anchorId === pinnedId)) return;
+      entry = { type: "tab", ...structuredClone(found.entry) };
       this.removeTabFromPinnedLayout(entry.tabId, entry.id);
     } else {
       throw new Error("缺少要移动的标签。");
     }
 
-    const targetNode = this.state.pinnedItems.find(node => node.type === "folder" && node.folderId === folderId);
-    if (anchorPinnedId != null) {
-      const pos = targetNode.items.findIndex(item => item.id === anchorPinnedId);
-      if (pos >= 0) targetNode.items.splice(pos + Number(after), 0, entry);
-      else targetNode.items.push(entry);
-    } else if (anchorTabId != null) {
-      const pos = targetNode.items.findIndex(item => item.tabId === anchorTabId);
-      if (pos >= 0) targetNode.items.splice(pos + Number(after), 0, entry);
-      else targetNode.items.push(entry);
-    } else {
-      targetNode.items.push(entry);
-    }
+    const targetLoc = this.findFolderLocation(folderId);
+    const targetList = targetLoc.node.items;
+    const resolvedAnchorKind = anchorKind || (anchorPinnedId != null ? "pinned" : (anchorTabId != null ? "tab" : null));
+    const resolvedAnchorId = anchorId ?? anchorPinnedId ?? anchorTabId ?? null;
+    const insertIndex = this.findAnchorIndex(targetList, {
+      anchorKind: resolvedAnchorKind,
+      anchorId: resolvedAnchorId,
+      after
+    });
+    targetList.splice(insertIndex, 0, entry);
     await this.syncPinnedChromeOrder();
     await this.save();
   }
 
   async removeFromFolder(tabId, pinnedId = null) {
     let entry;
-    let folderIndex = -1;
+    let found;
     if (tabId != null) {
       const tab = await this.api.tabs.get(tabId);
       if (tab.incognito) throw new Error("无痕标签无法操作。");
-      folderIndex = this.state.pinnedItems.findIndex(
-        node => node.type === "folder" && node.items.some(item => item.tabId === tabId)
-      );
-      if (folderIndex < 0) return;
-      const existing = this.findPinnedEntry({ tabId });
-      entry = this.makePinnedEntry(tab, existing?.entry?.pinnedUrl || tab.url, existing?.entry?.id || null);
+      found = this.findPinnedEntry({ tabId });
+      if (!found || !found.folderId) return;
+      entry = { type: "tab", ...this.makePinnedEntry(tab, found.entry?.pinnedUrl || tab.url, found.entry?.id || null) };
       this.removeTabFromPinnedLayout(tabId);
     } else if (pinnedId != null) {
-      folderIndex = this.state.pinnedItems.findIndex(
-        node => node.type === "folder" && node.items.some(item => item.id === pinnedId)
-      );
-      if (folderIndex < 0) return;
-      const existing = this.findPinnedEntry({ pinnedId });
-      entry = structuredClone(existing.entry);
+      found = this.findPinnedEntry({ pinnedId });
+      if (!found || !found.folderId) return;
+      entry = { type: "tab", ...structuredClone(found.entry) };
       this.removeTabFromPinnedLayout(entry.tabId, entry.id);
     } else {
       return;
     }
-    this.state.pinnedItems.splice(folderIndex + 1, 0, { type: "tab", ...entry });
+    const parentLoc = this.findFolderLocation(found.folderId);
+    if (parentLoc) {
+      parentLoc.list.splice(parentLoc.index + 1, 0, entry);
+    } else {
+      this.state.pinnedItems.push(entry);
+    }
     await this.syncPinnedChromeOrder();
     await this.save();
   }
 
-  async reorderFolder({ folderId, anchorKind, anchorId, after = false }) {
-    const sourceIndex = this.state.pinnedItems.findIndex(node => node.type === "folder" && node.folderId === folderId);
-    if (sourceIndex < 0) throw new Error("文件夹不存在。");
+  async reorderFolder({ folderId, targetFolderId = null, anchorKind = null, anchorId = null, after = false }) {
+    const sourceLoc = this.findFolderLocation(folderId);
+    if (!sourceLoc) throw new Error("文件夹不存在。");
     if (anchorKind === "folder" && anchorId === folderId) return;
-    const [folderNode] = this.state.pinnedItems.splice(sourceIndex, 1);
-    let insertIndex = this.state.pinnedItems.length;
-    if (anchorKind === "folder" && anchorId != null) {
-      const pos = this.state.pinnedItems.findIndex(node => node.type === "folder" && node.folderId === anchorId);
-      if (pos >= 0) insertIndex = pos + Number(after);
-    } else if (anchorKind === "pinned" && anchorId != null) {
-      const pos = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.id === anchorId);
-      if (pos >= 0) insertIndex = pos + Number(after);
-    } else if (anchorKind === "tab" && anchorId != null) {
-      const pos = this.state.pinnedItems.findIndex(node => node.type === "tab" && node.tabId === anchorId);
-      if (pos >= 0) insertIndex = pos + Number(after);
+    if (targetFolderId != null) {
+      if (this.containsFolder(sourceLoc.node, targetFolderId)) {
+        throw new Error("不能将文件夹移入自身或其子文件夹。");
+      }
+      if (!this.findFolderLocation(targetFolderId)) {
+        throw new Error("目标文件夹不存在。");
+      }
     }
-    this.state.pinnedItems.splice(insertIndex, 0, folderNode);
+    const [folderNode] = sourceLoc.list.splice(sourceLoc.index, 1);
+    let targetList = this.state.pinnedItems;
+    if (targetFolderId != null) {
+      const targetLoc = this.findFolderLocation(targetFolderId);
+      targetList = targetLoc.node.items;
+      const targetMeta = this.state.folders.find(item => item.id === targetFolderId);
+      if (targetMeta) targetMeta.collapsed = false;
+    }
+    const insertIndex = this.findAnchorIndex(targetList, { anchorKind, anchorId, after });
+    targetList.splice(insertIndex, 0, folderNode);
     await this.syncPinnedChromeOrder();
     await this.save();
   }
@@ -1111,6 +1168,8 @@ export class Keeper {
         tabId,
         pinnedId,
         folderId,
+        anchorKind,
+        anchorId,
         anchorTabId: anchorKind === "tab" ? anchorId : null,
         anchorPinnedId: anchorKind === "pinned" ? anchorId : null,
         after
@@ -1266,6 +1325,11 @@ export class Keeper {
       title: item.title || "",
       favIconUrl: item.favIconUrl || ""
     });
+    const serializeNode = node => (
+      node.type === "folder"
+        ? { type: "folder", folderId: node.folderId, items: (node.items || []).map(serializeNode) }
+        : { type: "tab", ...serializeItem(node) }
+    );
     return {
       schema: BACKUP_SCHEMA,
       schemaVersion: SCHEMA_VERSION,
@@ -1275,11 +1339,7 @@ export class Keeper {
       aliases: structuredClone(this.state.aliases),
       favorites: (this.state.favorites || []).map(serializeItem),
       folders: structuredClone(this.state.folders),
-      pinnedItems: this.state.pinnedItems.map(node => (
-        node.type === "folder"
-          ? { type: "folder", folderId: node.folderId, items: node.items.map(serializeItem) }
-          : { type: "tab", ...serializeItem(node) }
-      )),
+      pinnedItems: this.state.pinnedItems.map(serializeNode),
       archives: structuredClone(this.state.archives)
     };
   }
@@ -1311,23 +1371,34 @@ export class Keeper {
         }
       }
       const importedFolderUrls = new Set();
-      for (const node of validated.pinnedItems) {
-        if (node.type === "folder") {
-          for (const item of node.items || []) importedFolderUrls.add(item.pinnedUrl || item.url);
+      const collectFolderUrls = (list) => {
+        for (const node of Array.isArray(list) ? list : []) {
+          if (node.type === "folder") collectFolderUrls(node.items);
+          else if (node.pinnedUrl || node.url) importedFolderUrls.add(node.pinnedUrl || node.url);
         }
+      };
+      for (const node of validated.pinnedItems) {
+        if (node.type === "folder") collectFolderUrls(node.items);
       }
       if (importedFolderUrls.size) {
         this.state.pinnedItems = this.state.pinnedItems.filter(
           node => !(node.type === "tab" && (importedFolderUrls.has(node.url) || importedFolderUrls.has(node.pinnedUrl)))
         );
       }
-      const existingNodeFolderIds = new Set(
-        this.state.pinnedItems.filter(node => node.type === "folder").map(node => node.folderId)
-      );
+      const existingNodeFolderIds = new Set();
+      const collectFolderIds = (list) => {
+        for (const node of Array.isArray(list) ? list : []) {
+          if (node.type === "folder") {
+            existingNodeFolderIds.add(node.folderId);
+            collectFolderIds(node.items);
+          }
+        }
+      };
+      collectFolderIds(this.state.pinnedItems);
       for (const node of validated.pinnedItems) {
         if (node.type === "folder" && !existingNodeFolderIds.has(node.folderId)) {
           this.state.pinnedItems.push(structuredClone(node));
-          existingNodeFolderIds.add(node.folderId);
+          collectFolderIds([node]);
         }
       }
       const existingArchiveIds = new Set(this.state.archives.map(item => item.id));

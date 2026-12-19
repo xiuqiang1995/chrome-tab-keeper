@@ -360,7 +360,7 @@
       for (const node of model.pinnedLayout || []) {
         if (node.type === "folder") {
           hasPinned = true;
-          const totalCount = (node.items || []).length;
+          const totalCount = node.totalTabCount ?? (node.items || []).length;
           const btn = document.createElement("button");
           btn.className = "tk-rail-btn folder";
           btn.title = `${node.folder.name}（${totalCount} 个标签）`;

@@ -197,28 +197,28 @@ export function normalizeFoldersAndPinned(foldersRaw, pinnedItemsRaw) {
     };
   };
 
-  const pinnedItems = [];
-  for (const node of Array.isArray(pinnedItemsRaw) ? pinnedItemsRaw : []) {
-    if (!node || typeof node !== "object") continue;
-    if (node.type === "tab" && (typeof node.url === "string" || typeof node.pinnedUrl === "string")) {
-      const entry = normalizeEntry(node);
-      if (!entry.pinnedUrl && !entry.url) continue;
-      pinnedItems.push({ type: "tab", ...entry });
-    } else if (node.type === "folder" && typeof node.folderId === "string" && folderIds.has(node.folderId) && !seenFolders.has(node.folderId)) {
-      seenFolders.add(node.folderId);
-      const items = [];
-      for (const child of Array.isArray(node.items) ? node.items : []) {
-        if (!child || typeof child !== "object") continue;
-        // Strict single-level guarantee: folders cannot contain nested folders.
-        if (child.type === "folder") continue;
-        if (typeof child.url !== "string" && typeof child.pinnedUrl !== "string") continue;
-        const entry = normalizeEntry(child);
+  const normalizeList = (rawList) => {
+    const result = [];
+    for (const node of Array.isArray(rawList) ? rawList : []) {
+      if (!node || typeof node !== "object") continue;
+      if (node.type === "folder") {
+        if (typeof node.folderId !== "string" || !folderIds.has(node.folderId) || seenFolders.has(node.folderId)) continue;
+        seenFolders.add(node.folderId);
+        result.push({
+          type: "folder",
+          folderId: node.folderId,
+          items: normalizeList(node.items)
+        });
+      } else if (typeof node.url === "string" || typeof node.pinnedUrl === "string") {
+        const entry = normalizeEntry(node);
         if (!entry.pinnedUrl && !entry.url) continue;
-        items.push(entry);
+        result.push({ type: "tab", ...entry });
       }
-      pinnedItems.push({ type: "folder", folderId: node.folderId, items });
     }
-  }
+    return result;
+  };
+
+  const pinnedItems = normalizeList(pinnedItemsRaw);
 
   for (const folder of folders) {
     if (!seenFolders.has(folder.id)) {

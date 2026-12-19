@@ -327,13 +327,14 @@ test("1.3.0 Pinned 单层文件夹：新建、改名、折叠、Today 拖入自�
   assert.equal(model.tabs.find(t => t.id === 6).folderId, null);
 });
 
-test("1.3.0 跨浏览器重启按 URL 恢复文件夹归属与混排顺序，并严格阻止嵌套文件夹", async () => {
+test("1.3.0 跨浏览器重启按 URL 恢复文件夹归属与混排顺序，并支持多层嵌套文件夹", async () => {
   const env = groupedFixture();
   const keeper = env.newKeeper();
   await keeper.init();
 
   const f1 = await keeper.createFolder({ name: "研发", tabId: 1 });
-  await keeper.moveToFolder({ tabId: 2, folderId: f1.id });
+  const f2 = await keeper.createFolder({ name: "前端", parentFolderId: f1.id });
+  await keeper.moveToFolder({ tabId: 2, folderId: f2.id });
   await keeper.save();
 
   // Simulate full browser restart with fresh tab IDs (101, 102) and empty session epoch
@@ -347,19 +348,72 @@ test("1.3.0 跨浏览器重启按 URL 恢复文件夹归属与混排顺序，并
   const model = await restarted.model();
   const folderNode = model.pinnedLayout.find(n => n.type === "folder" && n.folder.id === f1.id);
   assert.deepEqual(folderNode.tabIds, [101, 102]);
+  assert.equal(folderNode.totalTabCount, 2);
+  const childFolderNode = folderNode.items.find(n => n.type === "folder" && n.folder.id === f2.id);
+  assert.ok(childFolderNode);
+  assert.deepEqual(childFolderNode.tabIds, [102]);
 
-  // Strict single-level sanitization on corrupted nested input
+  // Nested folders preserve hierarchy while deduplicating cyclic/duplicate folder references
   const migrated = migrateState({
     version: 2,
     settings: { enabled: false, hours: 12 },
     folders: [{ id: "f1", name: "父", collapsed: false }, { id: "f2", name: "子", collapsed: false }],
     pinnedItems: [
-      { type: "folder", folderId: "f1", items: [{ type: "folder", folderId: "f2", url: "https://x.test" }, { url: "https://example.test/0" }] }
+      {
+        type: "folder",
+        folderId: "f1",
+        items: [
+          { type: "folder", folderId: "f2", items: [{ type: "folder", folderId: "f1", items: [] }, { url: "https://example.test/1" }] },
+          { url: "https://example.test/0" }
+        ]
+      }
     ]
   });
   const parent = migrated.state.pinnedItems.find(n => n.type === "folder" && n.folderId === "f1");
-  assert.equal(parent.items.length, 1);
-  assert.equal(parent.items[0].url, "https://example.test/0");
+  assert.equal(parent.items.length, 2);
+  assert.equal(parent.items[0].type, "folder");
+  assert.equal(parent.items[0].folderId, "f2");
+  // Duplicate reference to f1 inside f2 is stripped (no cycle)
+  assert.equal(parent.items[0].items.length, 1);
+  assert.equal(parent.items[0].items[0].url, "https://example.test/1");
+  assert.equal(parent.items[1].url, "https://example.test/0");
+});
+
+test("嵌套文件夹完整操作：拖入嵌套、防环路、移出一层、原位解散提升与导入导出保留层级", async () => {
+  const env = groupedFixture();
+  const keeper = env.newKeeper();
+  await keeper.init();
+
+  const root = await keeper.createFolder({ name: "工作", tabId: 1 });
+  const sub = await keeper.createFolder({ name: "项目A", parentFolderId: root.id });
+  const leaf = await keeper.createFolder({ name: "文档", parentFolderId: sub.id });
+  await keeper.moveToFolder({ tabId: 2, folderId: leaf.id });
+
+  // Cycle prevention: moving root into its own descendant leaf must fail
+  await assert.rejects(
+    () => keeper.reorderFolder({ folderId: root.id, targetFolderId: leaf.id }),
+    /不能将文件夹移入自身或其子文件夹/
+  );
+
+  // Move tab 2 out of leaf -> moves up one level into sub (right after leaf)
+  await keeper.removeFromFolder(2);
+  let m = await keeper.model();
+  let rootNode = m.pinnedLayout.find(n => n.type === "folder" && n.folder.id === root.id);
+  let subNode = rootNode.items.find(n => n.type === "folder" && n.folder.id === sub.id);
+  assert.equal(subNode.items.some(n => n.type === "tab" && n.tabId === 2), true);
+
+  // Export & import (replace) preserves nested folder tree
+  const exported = await keeper.exportData();
+  const res = await keeper.importData(exported, { mode: "replace" });
+  assert.equal(res.folders, 3);
+
+  // Dissolving middle folder `sub` promotes both `leaf` and tab 2 into `root`
+  const dissolved = await keeper.dissolveFolder(sub.id);
+  assert.equal(dissolved.kept, 2);
+  m = await keeper.model();
+  rootNode = m.pinnedLayout.find(n => n.type === "folder" && n.folder.id === root.id);
+  assert.equal(rootNode.items.some(n => n.type === "folder" && n.folder.id === leaf.id), true);
+  assert.equal(rootNode.items.some(n => n.type === "tab" && n.tabId === 2), true);
 });
 
 test("版本迁移：1.2.0 (v1) -> 1.3.0 (v2) -> 1.4.0 (v3) 原位升级零丢失", async () => {

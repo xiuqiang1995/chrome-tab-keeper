@@ -830,54 +830,57 @@
         }, `${title} ${tab.url} ${fName}`, tab.active ? 22 : (tab.pinned ? 18 : 14));
       }
 
-      // 4. Sleeping Pinned Tabs
-      for (const node of model.pinnedLayout || []) {
-        const list = node.type === "tab" ? [node] : (node.items || []);
-        const fName = node.type === "folder" ? node.folder.name : "";
-        for (const item of list) {
-          if (!item.sleeping) continue;
-          const title = item.alias || item.title || item.pinnedUrl;
-          pushCandidate({
-            group: "休眠 Pinned",
-            id: `sleep:${item.pinnedId}`,
-            title,
-            sub: fName ? `${fName} · ${shortUrl(item.pinnedUrl)}` : shortUrl(item.pinnedUrl),
-            favIconUrl: item.favIconUrl,
-            icon: "moon",
-            badge: "休眠 · 唤醒",
-            run: () => this.run(async () => {
-              await this.send("wakePinned", { pinnedId: item.pinnedId });
-              return `已唤醒「${title}」`;
-            })
-          }, `${title} ${item.pinnedUrl} ${fName} sleep 休眠 pinned`, 16);
-        }
-      }
-
-      // 5. Folders
-      for (const node of model.pinnedLayout || []) {
-        if (node.type !== "folder") continue;
-        const folder = node.folder;
-        const count = (node.items || []).length;
-        pushCandidate({
-          group: "文件夹",
-          id: `folder:${folder.id}`,
-          title: folder.name,
-          sub: `${count} 个固定标签 · 点击展开并筛选`,
-          icon: folder.collapsed ? "folder" : "folderOpen",
-          badge: folder.collapsed ? "已折叠" : "文件夹",
-          run: () => {
-            this.onRequestExpand?.();
-            this.run(async () => {
-              if (folder.collapsed) {
-                await this.send("toggleFolder", { folderId: folder.id, collapsed: false });
+      // 4. Sleeping Pinned Tabs & 5. Folders (recursive for arbitrarily nested folders)
+      const walkPaletteLayout = (nodes, pathNames = [], ancestorIds = []) => {
+        for (const node of Array.isArray(nodes) ? nodes : []) {
+          if (node.type === "folder") {
+            const folder = node.folder;
+            const nextPath = [...pathNames, folder.name];
+            const pathLabel = nextPath.join(" / ");
+            const count = node.totalTabCount ?? (node.items || []).length;
+            pushCandidate({
+              group: "文件夹",
+              id: `folder:${folder.id}`,
+              title: pathLabel,
+              sub: `${count} 个固定标签 · 点击展开并筛选`,
+              icon: folder.collapsed ? "folder" : "folderOpen",
+              badge: folder.collapsed ? "已折叠" : "文件夹",
+              run: () => {
+                this.onRequestExpand?.();
+                this.run(async () => {
+                  for (const ancId of [...ancestorIds, folder.id]) {
+                    const f = this.foldersById?.get(ancId);
+                    if (f?.collapsed) {
+                      await this.send("toggleFolder", { folderId: ancId, collapsed: false });
+                    }
+                  }
+                  this.view = "open";
+                  this.searchInput.value = folder.name;
+                  this.render();
+                });
               }
-              this.view = "open";
-              this.searchInput.value = folder.name;
-              this.render();
-            });
+            }, `${pathLabel} folder 文件夹`, 15);
+            walkPaletteLayout(node.items, nextPath, [...ancestorIds, folder.id]);
+          } else if (node.sleeping) {
+            const title = node.alias || node.title || node.pinnedUrl;
+            const fName = pathNames.join(" / ");
+            pushCandidate({
+              group: "休眠 Pinned",
+              id: `sleep:${node.pinnedId}`,
+              title,
+              sub: fName ? `${fName} · ${shortUrl(node.pinnedUrl)}` : shortUrl(node.pinnedUrl),
+              favIconUrl: node.favIconUrl,
+              icon: "moon",
+              badge: "休眠 · 唤醒",
+              run: () => this.run(async () => {
+                await this.send("wakePinned", { pinnedId: node.pinnedId });
+                return `已唤醒「${title}」`;
+              })
+            }, `${title} ${node.pinnedUrl} ${fName} sleep 休眠 pinned`, 16);
           }
-        }, `${folder.name} folder 文件夹`, 15);
-      }
+        }
+      };
+      walkPaletteLayout(model.pinnedLayout || []);
 
       // Sort cleanly: when browsing without query, keep logical groups contiguous; when searching, sort by fuzzy score!
       if (!q) {
@@ -1286,13 +1289,16 @@
       return row;
     }
 
-    createFolderBlock(folder, childItems, query) {
+    createFolderBlock(folderNode, query, depth = 0) {
+      const { folder, children, totalTabCount = 0, parentFolderId = null } = folderNode;
       const block = el("div", "folder-block");
       block.dataset.folderId = folder.id;
+      block.dataset.depth = String(depth);
 
       const isCollapsed = Boolean(folder.collapsed) && !query;
       const headerRow = el("div", "folder-row");
       headerRow.dataset.folderId = folder.id;
+      headerRow.dataset.parentFolderId = parentFolderId || "";
       headerRow.dataset.kind = "folder";
       headerRow.dataset.collapsed = String(isCollapsed);
       headerRow.draggable = true;
@@ -1300,15 +1306,21 @@
       const toggleBtn = el("button", "folder-toggle");
       toggleBtn.dataset.folderToggle = folder.id;
       toggleBtn.setAttribute("aria-expanded", String(!isCollapsed));
-      toggleBtn.title = `${folder.name}（${childItems.length} 个固定标签）`;
+      toggleBtn.title = `${folder.name}（${totalTabCount} 个固定标签）`;
 
       const chev = createIcon("chevron");
       chev.classList.add("folder-chevron");
       const fIcon = createIcon(isCollapsed ? "folder" : "folderOpen");
       fIcon.classList.add("folder-icon");
-      toggleBtn.append(chev, fIcon, el("span", "folder-name", folder.name), el("span", "folder-count", childItems.length));
+      toggleBtn.append(chev, fIcon, el("span", "folder-name", folder.name), el("span", "folder-count", totalTabCount));
 
       const actions = el("div", "row-actions");
+      const subBtn = el("button");
+      subBtn.dataset.folderAction = "createSubfolder";
+      subBtn.title = "新建子文件夹";
+      subBtn.setAttribute("aria-label", "新建子文件夹");
+      subBtn.append(createIcon("folderPlus"));
+
       const editBtn = el("button");
       editBtn.dataset.folderAction = "renameFolder";
       editBtn.title = "重命名文件夹";
@@ -1322,20 +1334,24 @@
       moreBtn.setAttribute("aria-haspopup", "menu");
       moreBtn.append(createIcon("dots"));
 
-      actions.append(editBtn, moreBtn);
+      actions.append(subBtn, editBtn, moreBtn);
       headerRow.append(toggleBtn, actions);
       block.append(headerRow);
 
       if (!isCollapsed) {
         const childrenWrap = el("div", "folder-children");
         childrenWrap.dataset.folderDrop = folder.id;
-        if (!childItems.length) {
-          const emptyDrop = el("div", "folder-empty", "拖入标签以固定到此文件夹");
+        if (!children.length) {
+          const emptyDrop = el("div", "folder-empty", "拖入标签或子文件夹");
           emptyDrop.dataset.folderDrop = folder.id;
           childrenWrap.append(emptyDrop);
         } else {
-          for (const item of childItems) {
-            childrenWrap.append(this.createPinnedRow(item));
+          for (const item of children) {
+            if (item.type === "folder") {
+              childrenWrap.append(this.createFolderBlock(item, query, depth + 1));
+            } else {
+              childrenWrap.append(this.createPinnedRow(item.entry));
+            }
           }
         }
         block.append(childrenWrap);
@@ -1363,6 +1379,29 @@
       this.entries = new Map(all.map(entry => [String(entry.id), entry]));
       this.pinnedById = new Map();
       this.foldersById = new Map((this.model.folders || []).map(folder => [folder.id, folder]));
+      this.folderParentById = new Map();
+      this.folderPathById = new Map();
+      this.folderDescendantsById = new Map();
+      this.folderMenuList = [];
+
+      const indexFolderTree = (nodes, parentId = null, pathNames = [], depth = 0) => {
+        const subIds = new Set();
+        for (const node of Array.isArray(nodes) ? nodes : []) {
+          if (node.type !== "folder") continue;
+          const fid = node.folder.id;
+          const nextPath = [...pathNames, node.folder.name];
+          const pathLabel = nextPath.join(" / ");
+          this.folderParentById.set(fid, parentId);
+          this.folderPathById.set(fid, pathLabel);
+          this.folderMenuList.push({ id: fid, name: node.folder.name, path: pathLabel, depth });
+          const childDesc = indexFolderTree(node.items, fid, nextPath, depth + 1);
+          childDesc.add(fid);
+          this.folderDescendantsById.set(fid, childDesc);
+          for (const id of childDesc) subIds.add(id);
+        }
+        return subIds;
+      };
+      indexFolderTree(this.model.pinnedLayout || []);
 
       const query = this.searchInput.value.trim().toLowerCase();
       const matchesEntry = entry => !query || `${entry.alias || ""} ${entry.title || ""} ${entry.url || ""} ${entry.pinnedUrl || ""}`.toLowerCase().includes(query);
@@ -1389,27 +1428,37 @@
           fragment.append(section);
         }
       } else {
-        const pinnedNodes = [];
-        let visiblePinnedCount = 0;
-
-        for (const node of this.model.pinnedLayout || []) {
-          if (node.type === "tab") {
-            this.pinnedById.set(node.pinnedId, node);
-            if (matchesEntry(node)) {
-              pinnedNodes.push({ type: "tab", entry: node });
-              visiblePinnedCount++;
-            }
-          } else if (node.type === "folder") {
-            const allChildren = node.items || [];
-            for (const item of allChildren) this.pinnedById.set(item.pinnedId, item);
-            const nameMatch = query && node.folder.name.toLowerCase().includes(query);
-            const visibleChildren = (!query || nameMatch) ? allChildren : allChildren.filter(matchesEntry);
-            if (!query || nameMatch || visibleChildren.length) {
-              pinnedNodes.push({ type: "folder", folder: node.folder, children: visibleChildren });
-              visiblePinnedCount += visibleChildren.length;
+        const filterPinnedTree = (nodes, parentMatched = false, parentFolderId = null) => {
+          const out = [];
+          let tabCount = 0;
+          for (const node of Array.isArray(nodes) ? nodes : []) {
+            if (node.type === "folder") {
+              const nameMatch = Boolean(query) && node.folder.name.toLowerCase().includes(query);
+              const sub = filterPinnedTree(node.items, parentMatched || nameMatch, node.folder.id);
+              if (!query || parentMatched || nameMatch || sub.nodes.length) {
+                out.push({
+                  type: "folder",
+                  folder: node.folder,
+                  parentFolderId,
+                  totalTabCount: query ? sub.tabCount : (node.totalTabCount ?? sub.tabCount),
+                  children: sub.nodes
+                });
+                tabCount += sub.tabCount;
+              }
+            } else {
+              this.pinnedById.set(node.pinnedId, node);
+              if (!query || parentMatched || matchesEntry(node)) {
+                out.push({ type: "tab", entry: node });
+                tabCount += 1;
+              }
             }
           }
-        }
+          return { nodes: out, tabCount };
+        };
+
+        const filteredPinned = filterPinnedTree(this.model.pinnedLayout || []);
+        const pinnedNodes = filteredPinned.nodes;
+        const visiblePinnedCount = filteredPinned.tabCount;
 
         const ordinary = this.model.tabs.filter(tab => !tab.pinned && !tab.favoriteId && matchesEntry(tab));
 
@@ -1430,7 +1479,7 @@
           } else {
             for (const item of pinnedNodes) {
               if (item.type === "tab") pinned.append(this.createPinnedRow(item.entry));
-              else pinned.append(this.createFolderBlock(item.folder, item.children, query));
+              else pinned.append(this.createFolderBlock(item, query, 0));
             }
           }
 
@@ -1548,15 +1597,15 @@
         }
 
         this.menu.append(el("hr"));
-        const folders = this.model?.folders || [];
+        const folderChoices = this.folderMenuList || [];
         if (pinnedEntry.folderId) {
           this.appendMenuButton("removeFromFolder", "ungroup", "移出当前文件夹");
         }
-        if (folders.length) {
+        if (folderChoices.length) {
           this.menu.append(el("div", "menu-label", "移入文件夹"));
-          for (const folder of folders) {
+          for (const folder of folderChoices) {
             if (folder.id === pinnedEntry.folderId) continue;
-            const btn = this.appendMenuButton("moveToFolder", "folder", folder.name);
+            const btn = this.appendMenuButton("moveToFolder", "folder", folder.path);
             btn.dataset.targetFolderId = folder.id;
           }
         }
@@ -1575,11 +1624,11 @@
         if (webUrl(entry.url)) this.appendMenuButton("rename", "edit", "重命名", "F2");
 
         this.menu.append(el("hr"));
-        const folders = this.model?.folders || [];
-        if (folders.length) {
+        const folderChoices = this.folderMenuList || [];
+        if (folderChoices.length) {
           this.menu.append(el("div", "menu-label", "移入文件夹"));
-          for (const folder of folders) {
-            const btn = this.appendMenuButton("moveToFolder", "folder", folder.name);
+          for (const folder of folderChoices) {
+            const btn = this.appendMenuButton("moveToFolder", "folder", folder.path);
             btn.dataset.targetFolderId = folder.id;
           }
         }
@@ -1604,10 +1653,14 @@
       folderRow.classList.add("menu-open");
 
       this.menu.replaceChildren();
+      this.appendMenuButton("createSubfolder", "folderPlus", "新建子文件夹");
       this.appendMenuButton("renameFolder", "edit", "重命名文件夹", "F2");
       this.appendMenuButton("toggleFolder", "chevron", folder.collapsed ? "展开文件夹" : "折叠文件夹");
+      if (this.folderParentById?.get(folder.id)) {
+        this.appendMenuButton("moveFolderUp", "ungroup", "移出到上一级");
+      }
       this.menu.append(el("hr"));
-      this.appendMenuButton("dissolveFolder", "ungroup", "解散文件夹（保留标签）", "", true);
+      this.appendMenuButton("dissolveFolder", "ungroup", "解散文件夹（保留内容）", "", true);
 
       this.positionMenu(clientX, clientY, keyboard);
     }
@@ -1853,12 +1906,32 @@
           this.openFolderMenu(folderRow, box.right - 204, box.bottom + 2, event?.detail === 0);
           break;
         }
+        case "createSubfolder":
+          this.run(async () => {
+            const created = await this.send("createFolder", { name: "新建文件夹", parentFolderId: folder.id });
+            this.pendingRenameFolderId = created.id;
+            return "已新建子文件夹";
+          });
+          break;
+        case "moveFolderUp": {
+          const parentId = this.folderParentById?.get(folder.id) || null;
+          if (!parentId) break;
+          const grandParentId = this.folderParentById?.get(parentId) || null;
+          this.run(() => this.send("reorderFolder", {
+            folderId: folder.id,
+            targetFolderId: grandParentId,
+            anchorKind: "folder",
+            anchorId: parentId,
+            after: true
+          }));
+          break;
+        }
         case "renameFolder": this.startFolderRename(folderRow); break;
         case "toggleFolder": this.run(() => this.send("toggleFolder", { folderId: folder.id })); break;
         case "dissolveFolder":
           this.run(async () => {
             const res = await this.send("dissolveFolder", { folderId: folder.id });
-            return res?.kept ? `已解散文件夹，保留 ${res.kept} 个固定标签` : "已删除空文件夹";
+            return res?.kept ? `已解散文件夹，保留 ${res.kept} 项内容` : "已删除空文件夹";
           });
           break;
       }
@@ -1931,25 +2004,61 @@
       const zone = event.target.closest("[data-zone]");
       if (!zone || zone.dataset.zone === "archive") return null;
 
-      // Dragging a FOLDER: only allowed at top-level of Pinned zone (never nested!).
+      // Dragging a FOLDER: supports arbitrary nesting & sibling reordering (with cycle prevention).
       if (this.dragging.kind === "folder") {
         if (zone.dataset.zone !== "pinned") return null;
-        const folderBlock = event.target.closest(".folder-block");
-        if (folderBlock) {
-          const targetFolderId = folderBlock.dataset.folderId;
-          if (targetFolderId === this.dragging.id) return null;
-          const header = folderBlock.querySelector(".folder-row");
-          const rect = folderBlock.getBoundingClientRect();
-          const after = event.clientY >= rect.top + rect.height / 2;
+        const draggingId = this.dragging.id;
+        const forbidden = this.folderDescendantsById?.get(draggingId) || new Set([draggingId]);
+
+        const emptyBox = event.target.closest(".folder-empty");
+        if (emptyBox) {
+          const targetFolderId = emptyBox.dataset.folderDrop;
+          if (!targetFolderId || forbidden.has(targetFolderId)) return null;
           return {
-            mark: header,
-            className: after ? "drag-after" : "drag-before",
+            mark: emptyBox,
+            className: "drag-into",
             command: "reorderFolder",
-            params: { folderId: this.dragging.id, anchorKind: "folder", anchorId: targetFolderId, after }
+            params: { folderId: draggingId, targetFolderId, anchorKind: null, anchorId: null, after: true }
           };
         }
+
+        const folderRow = event.target.closest(".folder-row");
+        if (folderRow) {
+          const targetFolderId = folderRow.dataset.folderId;
+          if (!targetFolderId || forbidden.has(targetFolderId)) return null;
+          const targetParentId = folderRow.dataset.parentFolderId || null;
+          const rect = folderRow.getBoundingClientRect();
+          const ratio = (event.clientY - rect.top) / Math.max(1, rect.height);
+          if (ratio < 0.25) {
+            if (targetParentId && forbidden.has(targetParentId)) return null;
+            return {
+              mark: folderRow,
+              className: "drag-before",
+              command: "reorderFolder",
+              params: { folderId: draggingId, targetFolderId: targetParentId, anchorKind: "folder", anchorId: targetFolderId, after: false }
+            };
+          }
+          if (ratio > 0.75) {
+            if (targetParentId && forbidden.has(targetParentId)) return null;
+            return {
+              mark: folderRow,
+              className: "drag-after",
+              command: "reorderFolder",
+              params: { folderId: draggingId, targetFolderId: targetParentId, anchorKind: "folder", anchorId: targetFolderId, after: true }
+            };
+          }
+          return {
+            mark: folderRow,
+            className: "drag-into",
+            command: "reorderFolder",
+            params: { folderId: draggingId, targetFolderId, anchorKind: null, anchorId: null, after: true }
+          };
+        }
+
         const row = event.target.closest(".row");
-        if (row && !row.dataset.folderId) {
+        if (row) {
+          const targetFolderId = row.dataset.folderId || null;
+          if (targetFolderId && forbidden.has(targetFolderId)) return null;
           const rect = row.getBoundingClientRect();
           const after = event.clientY >= rect.top + rect.height / 2;
           const isPinnedRow = Boolean(row.dataset.pinnedId);
@@ -1958,18 +2067,20 @@
             className: after ? "drag-after" : "drag-before",
             command: "reorderFolder",
             params: {
-              folderId: this.dragging.id,
+              folderId: draggingId,
+              targetFolderId,
               anchorKind: isPinnedRow ? "pinned" : "tab",
               anchorId: isPinnedRow ? row.dataset.pinnedId : Number(row.dataset.id),
               after
             }
           };
         }
+
         return {
           mark: zone,
           className: "drop-end",
           command: "reorderFolder",
-          params: { folderId: this.dragging.id, anchorKind: null, anchorId: null, after: true }
+          params: { folderId: draggingId, targetFolderId: null, anchorKind: null, anchorId: null, after: true }
         };
       }
 
@@ -1992,6 +2103,7 @@
         const folderRow = event.target.closest(".folder-row");
         if (folderRow) {
           const folderId = folderRow.dataset.folderId;
+          const parentFolderId = folderRow.dataset.parentFolderId || null;
           const rect = folderRow.getBoundingClientRect();
           const ratio = (event.clientY - rect.top) / Math.max(1, rect.height);
           if (ratio < 0.22) {
@@ -1999,7 +2111,7 @@
               mark: folderRow,
               className: "drag-before",
               command: "place",
-              params: { tabId, pinnedId, pinned: true, folderId: null, anchorKind: "folder", anchorId: folderId, after: false }
+              params: { tabId, pinnedId, pinned: true, folderId: parentFolderId, anchorKind: "folder", anchorId: folderId, after: false }
             };
           }
           if (ratio > 0.78) {
@@ -2007,7 +2119,7 @@
               mark: folderRow,
               className: "drag-after",
               command: "place",
-              params: { tabId, pinnedId, pinned: true, folderId: null, anchorKind: "folder", anchorId: folderId, after: true }
+              params: { tabId, pinnedId, pinned: true, folderId: parentFolderId, anchorKind: "folder", anchorId: folderId, after: true }
             };
           }
           return {

@@ -432,9 +432,16 @@
 .folder-row.editing .row-actions { display: none; }
 
 .folder-children {
-  margin-left: 16px;
+  margin-left: 14px;
   padding-left: 8px;
   border-left: 1px solid var(--line);
+}
+.folder-children .folder-children {
+  margin-left: 10px;
+  padding-left: 6px;
+}
+.folder-children .folder-block {
+  margin: 1px 0 2px;
 }
 .folder-empty {
   height: 26px;
