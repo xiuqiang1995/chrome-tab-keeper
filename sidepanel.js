@@ -40,7 +40,7 @@
           }
           this.pending.clear();
           clearTimeout(this.reconnectTimer);
-          this.reconnectTimer = setTimeout(() => this.connect(), 600);
+          this.reconnectTimer = setTimeout(() => this.connect(), 150);
         });
       } catch {
         this.port = null;

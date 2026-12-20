@@ -13,12 +13,47 @@ export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
     return false;
   }
 
+  async function querySidepanelStatus() {
+    const portOpen = hasSidepanelPort();
+    if (typeof api.runtime?.getContexts !== "function") {
+      return { anyOpen: portOpen, windowIds: null };
+    }
+    try {
+      const contexts = await api.runtime.getContexts({ contextTypes: ["SIDE_PANEL"] });
+      if (!Array.isArray(contexts) || contexts.length === 0) {
+        return { anyOpen: portOpen, windowIds: portOpen ? null : new Set() };
+      }
+      const windowIds = new Set();
+      let unknownWindow = false;
+      for (const ctx of contexts) {
+        if (typeof ctx?.windowId === "number" && ctx.windowId >= 0) {
+          windowIds.add(ctx.windowId);
+        } else {
+          unknownWindow = true;
+        }
+      }
+      return { anyOpen: true, windowIds: unknownWindow ? null : windowIds };
+    } catch {
+      return { anyOpen: portOpen, windowIds: null };
+    }
+  }
+
+  function isSidepanelOpenForWindow(status, windowId) {
+    if (!status.anyOpen) return false;
+    if (!status.windowIds || windowId == null) return true;
+    return status.windowIds.has(windowId);
+  }
+
   function broadcastNow() {
     if (!ports.size) return Promise.resolve();
     return enqueue(async () => {
       if (!ports.size) return;
-      const data = { ...(await keeper.model()), sidepanelOpen: hasSidepanelPort() };
-      for (const port of [...ports.keys()]) {
+      const [baseModel, spStatus] = await Promise.all([keeper.model(), querySidepanelStatus()]);
+      for (const [port, meta] of [...ports.entries()]) {
+        const data = {
+          ...baseModel,
+          sidepanelOpen: isSidepanelOpenForWindow(spStatus, meta.windowId)
+        };
         try {
           port.postMessage({ type: "state", data });
         } catch {
@@ -99,6 +134,13 @@ export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
     }
     const data = await keeper.handle(message, sender);
     if (!READ_ONLY_TYPES.has(message.type)) scheduleBroadcast();
+    if (message.type === "model" && data && typeof data === "object") {
+      const spStatus = await querySidepanelStatus();
+      return {
+        ...data,
+        sidepanelOpen: isSidepanelOpenForWindow(spStatus, sender?.tab?.windowId ?? null)
+      };
+    }
     return data;
   }
 
@@ -110,7 +152,8 @@ export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
     }
     const kind = port.sender?.tab ? "content" : "sidepanel";
     const tabId = port.sender?.tab?.id ?? null;
-    ports.set(port, { kind, tabId });
+    const windowId = port.sender?.tab?.windowId ?? null;
+    ports.set(port, { kind, tabId, windowId });
 
     port.onDisconnect.addListener(() => {
       const removed = ports.get(port);
@@ -143,7 +186,11 @@ export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
     });
 
     enqueue(async () => {
-      const data = { ...(await keeper.model()), sidepanelOpen: hasSidepanelPort() };
+      const [baseModel, spStatus] = await Promise.all([keeper.model(), querySidepanelStatus()]);
+      const data = {
+        ...baseModel,
+        sidepanelOpen: isSidepanelOpenForWindow(spStatus, windowId)
+      };
       try { port.postMessage({ type: "state", data }); } catch {}
     }).catch(() => {});
     if (kind === "sidepanel") scheduleBroadcast();

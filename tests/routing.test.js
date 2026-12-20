@@ -177,6 +177,46 @@ test("原生侧栏与网页浮层抽屉互斥广播：侧栏开启时 sidepanelO
   assert.equal(contentPort.messages.filter(m => m.type === "state").at(-1).data.sidepanelOpen, false);
 });
 
+test("model 主动拉取（view.refresh）也保留 sidepanelOpen 状态，且支持 getContexts 按窗口精确抑制", async () => {
+  const env = makeEnv();
+  const contentWin1 = makePort({ tab: { id: 1, windowId: 1, incognito: false } });
+  const contentWin2 = makePort({ tab: { id: 2, windowId: 2, incognito: false } });
+  const sidePanelPort = makePort({ tab: null });
+
+  env.hub.attachPort(contentWin1);
+  env.hub.attachPort(sidePanelPort);
+  await new Promise(r => setTimeout(r, 20));
+
+  // Direct model RPC via port must preserve sidepanelOpen=true (prevents view.refresh() clobbering)
+  contentWin1.emitMessage({ requestId: 21, type: "model" });
+  await new Promise(r => setTimeout(r, 20));
+  const modelReply = contentWin1.messages.find(m => m.type === "response" && m.requestId === 21);
+  assert.equal(modelReply.ok, true);
+  assert.equal(modelReply.data.sidepanelOpen, true);
+
+  // Direct handleAction (sendMessage fallback) also includes sidepanelOpen
+  const directModel = await env.enqueue(() =>
+    env.hub.handleAction({ type: "model" }, { tab: { id: 1, windowId: 1 } })
+  );
+  assert.equal(directModel.sidepanelOpen, true);
+
+  // SW cold-start: no sidepanel port connected yet, but runtime.getContexts reports SIDE_PANEL in window 1 only
+  sidePanelPort.disconnect();
+  env.api.runtime.getContexts = async () => [{ contextType: "SIDE_PANEL", windowId: 1 }];
+  env.hub.attachPort(contentWin2);
+  await new Promise(r => setTimeout(r, 20));
+
+  const win1Model = await env.enqueue(() =>
+    env.hub.handleAction({ type: "model" }, { tab: { id: 1, windowId: 1 } })
+  );
+  const win2Model = await env.enqueue(() =>
+    env.hub.handleAction({ type: "model" }, { tab: { id: 2, windowId: 2 } })
+  );
+  assert.equal(win1Model.sidepanelOpen, true);
+  assert.equal(win2Model.sidepanelOpen, false);
+  assert.equal(contentWin2.messages.filter(m => m.type === "state").at(-1).data.sidepanelOpen, false);
+});
+
 test("openSidePanelImmediate 同步直调 sidePanel.open 保留用户手势，且将 user gesture 错误转为中文指引", async () => {
   const env = makeEnv();
   const pending = env.hub.openSidePanelImmediate({ tab: { id: 1, windowId: 7 } });

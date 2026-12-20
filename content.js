@@ -285,6 +285,7 @@
     }
 
     function openDrawer() {
+      if (sidepanelOpen) return;
       cancelPeekArm();
       clearTimeout(leaveTimer);
       drawerOpen = true;
@@ -303,6 +304,10 @@
     }
 
     function toggleDrawer() {
+      if (sidepanelOpen) {
+        closeDrawer(false);
+        return;
+      }
       if (drawerPinned || drawerOpen) {
         closeDrawer(true);
       } else {
@@ -437,7 +442,15 @@
       },
       onStateChange: data => {
         currentModel = data;
-        sidepanelOpen = Boolean(data.sidepanelOpen);
+        if (typeof data.sidepanelOpen === "boolean") {
+          sidepanelOpen = data.sidepanelOpen;
+        }
+        if (sidepanelOpen) {
+          drawerOpen = false;
+          pointerInEdgeZone = false;
+          cancelPeekArm();
+          clearTimeout(leaveTimer);
+        }
         const settings = data.settings || {};
         drawerMode = settings.drawerMode === "rail" ? "rail" : "edge";
         drawerPinned = Boolean(settings.drawerPinned);
