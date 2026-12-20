@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tab Keeper",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Arc 风格左侧可缩抽屉与原生侧栏双模融合：支持 Favorites 宫格、Pinned 休眠与原址复位、Today 一键清空撤销及 Cmd+K 命令条。",
   "minimum_chrome_version": "121",
   "icons": {

@@ -307,7 +307,7 @@
 
       const heading = el("div", "sheet-heading");
       const titleH1 = el("h1", "", "设置");
-      this.versionEl = el("small", "", "v1.4.2");
+      this.versionEl = el("small", "", "v1.4.3");
       this.settingsCloseBtn = el("button", "icon-button");
       this.settingsCloseBtn.setAttribute("aria-label", "关闭设置");
       this.settingsCloseBtn.append(createIcon("close"));
@@ -1094,7 +1094,7 @@
 
       this.drawerShortcutEl.textContent = shortcuts?.toggleDrawer || (mac ? "⌥S" : "Alt+S");
       this.pinShortcutEl.textContent = shortcuts?.togglePin || shortcut || "未设置";
-      this.versionEl.textContent = `v${version || "1.4.2"}`;
+      this.versionEl.textContent = `v${version || "1.4.3"}`;
     }
 
     renderFavorites(showEmptyDropHint = false) {
