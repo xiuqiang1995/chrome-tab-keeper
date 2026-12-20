@@ -327,11 +327,11 @@
         if (sleeping) btn.classList.add("sleeping");
         btn.title = title;
         btn.setAttribute("aria-label", title);
-        if (/^(https?:\/\/|data:image\/)/i.test(favIconUrl || "")) {
+        if (TabKeeperView.canLoadFaviconUrl(favIconUrl)) {
           const img = document.createElement("img");
           img.alt = "";
           img.referrerPolicy = "no-referrer";
-          img.src = favIconUrl;
+          img.src = favIconUrl.trim();
           img.addEventListener("error", () => {
             img.remove();
             btn.append(createIcon("page"));

@@ -82,19 +82,29 @@
     area.remove();
   }
 
+  function canLoadFaviconUrl(favIconUrl, pageProtocol = globalThis.location?.protocol || "") {
+    if (typeof favIconUrl !== "string") return false;
+    const trimmed = favIconUrl.trim();
+    if (/^(https:\/\/|data:image\/)/i.test(trimmed)) return true;
+    if (/^http:\/\//i.test(trimmed)) {
+      return String(pageProtocol).toLowerCase() !== "https:";
+    }
+    return false;
+  }
+
   function createFaviconEl(url, favIconUrl, iconClass = "favicon") {
     const wrap = el("span", iconClass);
     wrap.setAttribute("aria-hidden", "true");
     const fallbackSvg = createIcon("page");
     wrap.append(fallbackSvg);
-    if (/^(https?:\/\/|data:image\/)/i.test(favIconUrl || "")) {
+    if (canLoadFaviconUrl(favIconUrl)) {
       const img = el("img");
       img.alt = "";
       img.referrerPolicy = "no-referrer";
       img.loading = "lazy";
       img.addEventListener("load", () => { fallbackSvg.style.visibility = "hidden"; }, { once: true });
       img.addEventListener("error", () => img.remove(), { once: true });
-      img.src = favIconUrl;
+      img.src = favIconUrl.trim();
       wrap.append(img);
     }
     return wrap;
@@ -940,11 +950,11 @@
           btn.setAttribute("aria-selected", String(selected));
 
           const iconWrap = el("span", "tk-pal-icon");
-          if (item.favIconUrl && /^(https?:\/\/|data:image\/)/i.test(item.favIconUrl)) {
+          if (canLoadFaviconUrl(item.favIconUrl)) {
             const img = el("img");
             img.alt = "";
             img.referrerPolicy = "no-referrer";
-            img.src = item.favIconUrl;
+            img.src = item.favIconUrl.trim();
             img.addEventListener("error", () => {
               img.remove();
               iconWrap.append(createIcon(item.icon || "page"));
@@ -2778,5 +2788,6 @@
     }
   }
 
+  TabKeeperView.canLoadFaviconUrl = canLoadFaviconUrl;
   globalThis.TabKeeperView = TabKeeperView;
 })();
