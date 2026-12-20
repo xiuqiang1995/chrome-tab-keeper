@@ -64,7 +64,7 @@
 ### 全新安装
 1. 克隆仓库或下载 Release 压缩包并解压：
    ```bash
-   git clone https://github.com/xiuqiang1995/chrome-tab-keeper.git
+   git clone https://github.com/xqql-ai/chrome-tab-keeper.git
    ```
 2. 在 Chrome（121 及以上版本）地址栏打开 `chrome://extensions`。
 3. 开启右上角 **「开发者模式」**。
