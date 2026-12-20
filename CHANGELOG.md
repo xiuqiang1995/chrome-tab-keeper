@@ -1,6 +1,21 @@
 # Changelog
 
-All notable changes to **独页 · Tab Keeper** are documented in this file.
+All notable changes to **Tab Keeper** are documented in this file.
+
+## [1.4.2] - 2026-12-20
+
+### Changed
+- **品牌名称统一**：将扩展名、界面文案、文档与备份校验文案统一为纯英文 **Tab Keeper**，并统一 GitHub 仓库地址为 `https://github.com/xqql-ai/chrome-tab-keeper`。
+- **界面文案优化**：重写设置面板说明为更直白的中文文案，并修复切换开关胶囊换行问题；原生 Side Panel 中自动隐藏仅适用于网页浮层抽屉的设置与命令。
+
+### Added
+- **多级嵌套文件夹**：Pinned 文件夹支持任意层级嵌套、循环嵌套防护、递归展开/折叠与拖拽归类。
+- **Chrome 原生可折叠「固定」标签组**：将 Favorites 与 Pinned 活跃标签自动归入灰色可折叠的「固定」标签组，保持浏览器顶部标签栏简洁。
+- **抽屉透明度滑块**：支持手动调节浮层抽屉背景透明度（30%–100%，默认 94%）。
+
+### Fixed
+- 修复打开 Chrome 原生 Side Panel 时的用户手势保留问题，并在原生侧栏打开时可靠抑制网页左侧浮层抽屉，避免双侧栏重叠。
+- 修复扩展重载后旧网页残余抽屉 DOM 的自动清理。
 
 ## [1.4.1] - 2026-12-10
 

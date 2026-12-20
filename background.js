@@ -16,7 +16,7 @@ function enqueue(operation) {
   });
   tail = result.catch(async () => {
     ready = false;
-    console.error("[独页] 操作失败，已中止本轮；归档记录保留。");
+    console.error("[Tab Keeper] 操作失败，已中止本轮；归档记录保留。");
   });
   return result;
 }

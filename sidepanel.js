@@ -58,7 +58,7 @@
         } catch {}
       }
       const res = await chrome.runtime.sendMessage({ type, ...params });
-      if (!res?.ok) throw new Error(res?.error || "请重新打开独页侧栏。");
+      if (!res?.ok) throw new Error(res?.error || "请重新打开 Tab Keeper 侧栏。");
       this.connect();
       return res.data;
     }

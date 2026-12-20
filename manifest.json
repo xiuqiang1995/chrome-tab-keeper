@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "独页 · Tab Keeper",
-  "version": "1.4.1",
+  "name": "Tab Keeper",
+  "version": "1.4.2",
   "description": "Arc 风格左侧可缩抽屉与原生侧栏双模融合：支持 Favorites 宫格、Pinned 休眠与原址复位、Today 一键清空撤销及 Cmd+K 命令条。",
   "minimum_chrome_version": "121",
   "icons": {
@@ -16,7 +16,7 @@
     "type": "module"
   },
   "action": {
-    "default_title": "展开 / 收起独页抽屉（受保护页打开原生侧栏）",
+    "default_title": "展开 / 收起 Tab Keeper 抽屉（受保护页打开原生侧栏）",
     "default_icon": {
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png"

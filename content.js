@@ -146,16 +146,16 @@
     // 14px invisible hover zone + 4px visual indicator pill (zero click blocking on host page!)
     const edgeTrigger = document.createElement("div");
     edgeTrigger.className = "tk-edge-trigger";
-    edgeTrigger.setAttribute("aria-label", "呼出独页标签抽屉");
+    edgeTrigger.setAttribute("aria-label", "呼出 Tab Keeper 标签抽屉");
     const edgePill = document.createElement("div");
     edgePill.className = "tk-edge-pill";
-    edgePill.title = "悬停或点击呼出独页抽屉（⌥S / Alt+S）";
+    edgePill.title = "悬停或点击呼出 Tab Keeper 抽屉（⌥S / Alt+S）";
     edgeTrigger.append(edgePill);
 
     // 48px icon rail
     const rail = document.createElement("aside");
     rail.className = "tk-rail";
-    rail.setAttribute("aria-label", "独页图标窄轨");
+    rail.setAttribute("aria-label", "Tab Keeper 图标窄轨");
     rail.hidden = true;
 
     const railExpandBtn = document.createElement("button");

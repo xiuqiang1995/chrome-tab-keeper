@@ -307,7 +307,7 @@
 
       const heading = el("div", "sheet-heading");
       const titleH1 = el("h1", "", "设置");
-      this.versionEl = el("small", "", "v1.4.1");
+      this.versionEl = el("small", "", "v1.4.2");
       this.settingsCloseBtn = el("button", "icon-button");
       this.settingsCloseBtn.setAttribute("aria-label", "关闭设置");
       this.settingsCloseBtn.append(createIcon("close"));
@@ -490,7 +490,7 @@
       const palFoot = el("div", "tk-palette-foot");
       palFoot.append(
         el("span", "", "↑↓ 移动 · ↵ 执行 · Esc 关闭"),
-        el("span", "", `独页 ${mac ? "⌘K" : "Ctrl+K"}`)
+        el("span", "", `Tab Keeper ${mac ? "⌘K" : "Ctrl+K"}`)
       );
 
       this.paletteDialog.append(palHead, this.paletteList, palFoot);
@@ -1094,7 +1094,7 @@
 
       this.drawerShortcutEl.textContent = shortcuts?.toggleDrawer || (mac ? "⌥S" : "Alt+S");
       this.pinShortcutEl.textContent = shortcuts?.togglePin || shortcut || "未设置";
-      this.versionEl.textContent = `v${version || "1.4.1"}`;
+      this.versionEl.textContent = `v${version || "1.4.2"}`;
     }
 
     renderFavorites(showEmptyDropHint = false) {

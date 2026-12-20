@@ -1,9 +1,9 @@
-# 独页 · Tab Keeper
+# Tab Keeper
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-green.svg)](manifest.json)
 
-**独页 · Tab Keeper** 是一款零构建、纯原生、本地优先的 Chrome Manifest V3 垂直标签管理扩展。融合 Arc 风格的左侧可缩抽屉体验与 Chrome 原生 Side Panel，在不打断网页排版的前提下提供 Favorites 高频大图标宫格、Pinned 休眠与原址复位、Today 一键清空撤销、以及 `Cmd+K` 快捷命令条。
+**Tab Keeper** 是一款零构建、纯原生、本地优先的 Chrome Manifest V3 垂直标签管理扩展。融合 Arc 风格的左侧可缩抽屉体验与 Chrome 原生 Side Panel，在不打断网页排版的前提下提供 Favorites 高频大图标宫格、Pinned 休眠与原址复位、Today 一键清空撤销、以及 `Cmd+K` 快捷命令条。
 
 ## 核心特性
 
@@ -18,7 +18,7 @@
 - **Pinned 休眠不删 + 一键 `↺` 复位原固定 URL**
   - 点击 Pinned 固定页关闭 `×`（或关闭浏览器标签）时，仅关闭底层 Chrome 标签释放内存，条目变灰进入「休眠（Sleeping）」态并保留在原位或原文件夹中，单击秒唤醒恢复。
   - 自动记录每个固定标签的原始固定地址（`pinnedUrl`）；当在固定页内跳转子路径后，悬停出现紫色 `↺` 按钮，一键复位回到原固定 URL。
-  - 保留真正的「取消固定 / 移出 Pinned」菜单项，支持单层文件夹分类、拖拽混排与原位解散。
+  - 保留真正的「取消固定 / 移出 Pinned」菜单项，支持多级嵌套文件夹分类、拖拽混排与原位解散；Favorites 与 Pinned 标签同步归入可折叠的 Chrome 原生「固定」标签组，保持顶部标签栏清爽。
 - **Today 一键 Clear + 5 秒可撤销 Toast**
   - Today 顶部提供一键 `Clear` 扫帚按钮，清理当前窗口的非固定/非 Favorites 临时标签页。
   - 清空后底部平滑弹出 5 秒倒计时可撤销 Toast，5 秒内一键完整恢复全部被清空标签页与原始顺序。
@@ -29,7 +29,7 @@
   - **`Cmd+K` / `Ctrl+K` 快捷命令条**：支持实时模糊搜索全部打开标签、休眠 Pinned、Favorites、文件夹与高频命令（切形态、Clear Today、新建文件夹、固定当前页等），全键盘 `↑/↓/Enter/Esc` 操控。
 - **本地 JSON 备份与无损升级**
   - 支持一键导出 / 导入 JSON 备份（含 Favorites、文件夹、原固定 URL、自定义名称、归档与设置）。
-  - 从 `1.2.0 / 1.3.0 / 1.4.0` 原位升级至 `1.4.1` 自动完成无损数据迁移。
+  - 从 `1.2.0 / 1.3.0 / 1.4.0 / 1.4.1` 原位升级至 `1.4.2` 自动完成无损数据迁移。
 
 ## 架构概览
 
@@ -73,8 +73,8 @@
 
 ### 从旧版本原位升级
 1. 覆盖原解压目录文件（或拉取最新代码）。
-2. 打开 `chrome://extensions`，在原有 **「独页 · Tab Keeper」** 卡片上点击 **「重新加载」**（无需移除旧扩展）。
-3. 核对版本号为 **1.4.1**，刷新已打开的普通网页即可生效；原有固定标签、文件夹、自定义名称、归档和设置均自动无损迁移保留。
+2. 打开 `chrome://extensions`，在原有 **「Tab Keeper」** 卡片上点击 **「重新加载」**（无需移除旧扩展）。
+3. 核对版本号为 **1.4.2**，刷新已打开的普通网页即可生效；原有固定标签、文件夹、自定义名称、归档和设置均自动无损迁移保留。
 
 > 注意：在扩展管理页点击「移除」会清空 Chrome 为该扩展保存的本地数据；如需重装或迁移设备，请先在「设置 → 本地备份与恢复」中导出 JSON 备份。
 
@@ -99,6 +99,7 @@
 | 权限 | 用途说明 |
 | --- | --- |
 | `tabs` | 读取与管理各窗口标签列表、固定与休眠唤醒、复位原 URL、清空与撤销恢复 |
+| `tabGroups` | 将 Favorites 与 Pinned 标签归入可折叠的 Chrome 原生「固定」标签组，减少顶部标签栏占用 |
 | `storage` | 将 Favorites、文件夹、休眠固定页、自定义别名、归档记录与抽屉偏好保存在本机 `chrome.storage.local`（严格限制 `TRUSTED_CONTEXTS`） |
 | `alarms` | 定时检查闲置网页（仅在用户显式确认开启自动清理后生效） |
 | `sidePanel` | 在 `chrome://` 等受保护页面自动回退展示原生侧栏 |

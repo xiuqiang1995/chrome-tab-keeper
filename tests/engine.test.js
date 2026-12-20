@@ -541,7 +541,7 @@ test("数据导入导出：导出完整快照、兼容导入并合并归档/文�
   assert.equal((await keeper2.sweep()).closed, 0);
 
   // Reject malformed backup
-  await assert.rejects(() => keeper2.importData({ schema: "wrong", schemaVersion: 3 }), /有效的独页备份/);
+  await assert.rejects(() => keeper2.importData({ schema: "wrong", schemaVersion: 3 }), /有效的 Tab Keeper 备份/);
 });
 
 test("Clear 仅归档所选安全标签，右键菜单边界与输入法按键校验", async () => {
