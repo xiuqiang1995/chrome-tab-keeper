@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Keeper } from "../engine.js";
-import { createPortHub } from "../router.js";
+import { createDevReloader, createPortHub } from "../router.js";
 
 function makePort({ name = "tab-keeper-ui", id = "ext-self", tab = null } = {}) {
   const messages = [];
@@ -232,4 +232,72 @@ test("openSidePanelImmediate 同步直调 sidePanel.open 保留用户手势，�
     () => env.hub.openSidePanelImmediate({ tab: { id: 1, windowId: 7 } }),
     /无法从当前页面直接唤起原生侧栏/
   );
+});
+
+test("本地免手动热重载：仅无 update_url 解压版生效，跨 SW 休眠感知 .reload-stamp 变化且防死循环", async () => {
+  let clock = 1000;
+  let stamp = "1700000001";
+  let reloadCount = 0;
+  const session = {};
+  const makeApi = (manifest = { version: "1.4.1" }) => ({
+    runtime: {
+      getManifest: () => manifest,
+      getURL: p => `chrome-extension://ext-self/${p}`,
+      reload: () => { reloadCount += 1; }
+    },
+    storage: {
+      session: {
+        get: async key => ({ [key]: session[key] }),
+        set: async patch => Object.assign(session, patch)
+      }
+    }
+  });
+  const fetchImpl = async () => ({ ok: true, text: async () => `${stamp}\n` });
+
+  // 商店版（含 update_url）永远静默不重载
+  const storeReloader = createDevReloader({
+    api: makeApi({ version: "1.4.1", update_url: "https://clients2.google.com/service/update2/crx" }),
+    fetchImpl,
+    now: () => clock
+  });
+  assert.equal(storeReloader.isUnpacked(), false);
+  assert.equal(await storeReloader.check(true), false);
+  assert.equal(reloadCount, 0);
+
+  // 本地解压版：首次启动记录基线不重载
+  const devReloader = createDevReloader({
+    api: makeApi(),
+    fetchImpl,
+    now: () => clock,
+    minIntervalMs: 1500
+  });
+  assert.equal(devReloader.isUnpacked(), true);
+  assert.equal(await devReloader.check(true), false);
+  assert.equal(reloadCount, 0);
+
+  // 节流窗口内重复检查跳过
+  stamp = "1700000002";
+  clock += 500;
+  assert.equal(await devReloader.check(), false);
+  assert.equal(reloadCount, 0);
+
+  // 超过节流窗口且标记变化 -> 触发 runtime.reload() 且写入新基线防循环
+  clock += 1500;
+  assert.equal(await devReloader.check(), true);
+  assert.equal(reloadCount, 1);
+
+  // 重载后再次检查同一标记不会死循环
+  clock += 2000;
+  assert.equal(await devReloader.check(), false);
+  assert.equal(reloadCount, 1);
+
+  // 模拟 SW 休眠后冷启动（新实例，内存 baseline 清空，但 storage.session 保留旧基线）
+  stamp = "1700000003";
+  const wokenReloader = createDevReloader({
+    api: makeApi(),
+    fetchImpl,
+    now: () => clock
+  });
+  assert.equal(await wokenReloader.check(true), true);
+  assert.equal(reloadCount, 2);
 });

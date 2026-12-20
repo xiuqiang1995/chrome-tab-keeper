@@ -6,3 +6,4 @@ logs/
 artifacts/
 *.zip
 *.log
+.reload-stamp

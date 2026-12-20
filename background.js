@@ -1,6 +1,6 @@
 import { Keeper } from "./engine.js";
 import { ALARM_NAME } from "./core.js";
-import { createPortHub } from "./router.js";
+import { createDevReloader, createPortHub } from "./router.js";
 
 const keeper = new Keeper(chrome);
 let tail = Promise.resolve();
@@ -26,9 +26,11 @@ function background(operation) {
 }
 
 const hub = createPortHub({ api: chrome, enqueue, keeper });
+const devReloader = createDevReloader({ api: chrome });
 
 chrome.runtime.onConnect.addListener(port => {
   hub.attachPort(port);
+  devReloader.check().catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -48,6 +50,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.action.onClicked.addListener(tab => {
+  devReloader.check().catch(() => {});
   hub.toggleSurfaceForTab(tab);
 });
 
@@ -65,6 +68,7 @@ chrome.commands.onCommand.addListener((command, tab) => {
 });
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  devReloader.check().catch(() => {});
   const previous = keeper.activate(tabId, windowId);
   background(async () => {
     if (previous !== undefined) await keeper.touch(previous);
@@ -104,8 +108,15 @@ chrome.tabGroups?.onRemoved?.addListener(group => {
   keeper.onTabGroupRemoved(group.id);
 });
 
+chrome.windows?.onFocusChanged?.addListener(windowId => {
+  if (windowId !== chrome.windows.WINDOW_ID_NONE) {
+    devReloader.check().catch(() => {});
+  }
+});
+
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === ALARM_NAME) {
+    devReloader.check().catch(() => {});
     background(async () => {
       await keeper.sweep();
       hub.scheduleBroadcast();
@@ -113,6 +124,13 @@ chrome.alarms.onAlarm.addListener(alarm => {
   }
 });
 
-chrome.runtime.onStartup.addListener(() => background(async () => {}));
-chrome.runtime.onInstalled.addListener(() => background(async () => {}));
+chrome.runtime.onStartup.addListener(() => {
+  devReloader.check(true).catch(() => {});
+  background(async () => {});
+});
+chrome.runtime.onInstalled.addListener(() => {
+  devReloader.check(true).catch(() => {});
+  background(async () => {});
+});
+devReloader.check(true).catch(() => {});
 background(async () => {});

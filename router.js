@@ -1,6 +1,86 @@
 import { isProtectedUrl } from "./core.js";
 
 const READ_ONLY_TYPES = new Set(["model", "export"]);
+const DEV_RELOAD_STAMP_KEY = "tabKeeperDevReloadStamp";
+const DEV_RELOAD_FILE = ".reload-stamp";
+
+export function createDevReloader({
+  api,
+  fetchImpl = globalThis.fetch,
+  now = () => Date.now(),
+  minIntervalMs = 1500
+} = {}) {
+  let baseline = null;
+  let lastCheckedAt = -Infinity;
+  let inflight = null;
+
+  function isUnpacked() {
+    try {
+      const manifest = api?.runtime?.getManifest?.();
+      return Boolean(manifest) && !manifest.update_url;
+    } catch {
+      return false;
+    }
+  }
+
+  async function readStamp() {
+    if (typeof fetchImpl !== "function" || typeof api?.runtime?.getURL !== "function") return null;
+    try {
+      const res = await fetchImpl(api.runtime.getURL(DEV_RELOAD_FILE), { cache: "no-store" });
+      if (!res?.ok) return null;
+      const text = (await res.text()).trim();
+      return text || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function check(force = false) {
+    if (!isUnpacked()) return false;
+    const t = now();
+    if (!force && t - lastCheckedAt < minIntervalMs) return false;
+    if (inflight) return inflight;
+    lastCheckedAt = t;
+
+    inflight = (async () => {
+      const current = await readStamp();
+      if (!current) return false;
+
+      if (baseline === null) {
+        try {
+          const stored = await api.storage?.session?.get?.(DEV_RELOAD_STAMP_KEY);
+          if (typeof stored?.[DEV_RELOAD_STAMP_KEY] === "string" && stored[DEV_RELOAD_STAMP_KEY]) {
+            baseline = stored[DEV_RELOAD_STAMP_KEY];
+          }
+        } catch {}
+      }
+
+      if (baseline === null) {
+        baseline = current;
+        try {
+          await api.storage?.session?.set?.({ [DEV_RELOAD_STAMP_KEY]: current });
+        } catch {}
+        return false;
+      }
+
+      if (current !== baseline) {
+        baseline = current;
+        try {
+          await api.storage?.session?.set?.({ [DEV_RELOAD_STAMP_KEY]: current });
+        } catch {}
+        api.runtime?.reload?.();
+        return true;
+      }
+      return false;
+    })().finally(() => {
+      inflight = null;
+    });
+
+    return inflight;
+  }
+
+  return { check, isUnpacked };
+}
 
 export function createPortHub({ api, enqueue, keeper, broadcastDelayMs = 60 }) {
   const ports = new Map();
